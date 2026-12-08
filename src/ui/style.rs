@@ -18,6 +18,7 @@ window.ghostpdf {{ background: {bg}; color: {fg}; }}
 .statusline {{ padding: 3px 12px; border-top: 1px solid {rule}; color: {muted}; }}
 .statusline entry, .notice entry {{ min-height: 0; padding: 0 6px; border-radius: 0; }}
 .pane .mode {{ color: {muted}; }}
+.pane .unsaved {{ color: {warn}; font-weight: bold; }}
 .pane.focused .mode {{ color: {accent}; font-weight: bold; }}
 .notice {{ padding: 4px 12px; border-bottom: 1px solid {warn}; color: {warn}; }}
 .panel {{ background: {bg}; border-right: 1px solid {rule}; }}

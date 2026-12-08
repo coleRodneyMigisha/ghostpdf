@@ -3,6 +3,7 @@
 
 use super::pane::Pane;
 use ghostpdf::cache::Cache;
+use ghostpdf::edit::{self, History, Plan, Stamp};
 use ghostpdf::engine::{Heading, Link};
 use ghostpdf::worker::{self, Handle, Job, Reply, Request};
 use gtk4::prelude::*;
@@ -41,6 +42,12 @@ pub struct Doc {
     panes: RefCell<Vec<Weak<Pane>>>,
     monitor: RefCell<Option<gio::FileMonitor>>,
     reload_due: Cell<bool>,
+    history: RefCell<History>,
+    /// The file as it was read or last saved.
+    stamp: Cell<Option<Stamp>>,
+    after_save: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// While the file is being written, no further edits are taken.
+    saving: Cell<bool>,
 }
 
 impl Doc {
@@ -60,6 +67,10 @@ impl Doc {
             panes: RefCell::default(),
             monitor: RefCell::default(),
             reload_due: Cell::new(false),
+            history: RefCell::default(),
+            stamp: Cell::default(),
+            after_save: RefCell::default(),
+            saving: Cell::new(false),
         });
         doc.start();
         doc.watch();
@@ -68,12 +79,9 @@ impl Doc {
 
     /// Start (or restart) the render thread and forget what came from the old one.
     fn start(self: &Rc<Self>) {
-        self.pages.borrow_mut().clear();
-        self.thumbs.borrow_mut().clear();
-        self.links.borrow_mut().clear();
-        self.links_asked.borrow_mut().clear();
-        self.failed.borrow_mut().clear();
-        self.sent.borrow_mut().clear();
+        self.history.borrow_mut().clear();
+        self.stamp.set(edit::stamp(&self.path));
+        self.forget_renders();
         let (handle, replies) = worker::spawn(self.path.clone());
         *self.handle.borrow_mut() = Some(handle);
         let doc = Rc::downgrade(self);
@@ -84,6 +92,95 @@ impl Doc {
                 doc.receive(reply);
             }
         });
+    }
+
+    fn forget_renders(&self) {
+        self.pages.borrow_mut().clear();
+        self.thumbs.borrow_mut().clear();
+        self.links.borrow_mut().clear();
+        self.links_asked.borrow_mut().clear();
+        self.failed.borrow_mut().clear();
+        self.sent.borrow_mut().clear();
+    }
+
+    /// Unsaved page edits.
+    pub fn dirty(&self) -> bool {
+        self.history.borrow().dirty()
+    }
+
+    /// The pages as they are now; `None` while loading or saving.
+    pub fn plan(&self) -> Option<Plan> {
+        if self.saving.get() {
+            return None;
+        }
+        self.history.borrow().current().cloned()
+    }
+
+    fn show(&self, plan: Option<Plan>) {
+        if let Some(plan) = plan {
+            for pane in self.live_panes() {
+                pane.before_reload();
+            }
+            self.send(Request::Edit(plan));
+        }
+    }
+
+    pub fn apply(&self, plan: Plan) {
+        self.history.borrow_mut().push(plan.clone());
+        self.show(Some(plan));
+    }
+
+    pub fn undo(self: &Rc<Self>) {
+        if self.saving.get() {
+            return;
+        }
+        let plan = self.history.borrow_mut().undo().cloned();
+        // Back to the file itself, which someone else may have changed since.
+        if plan.is_some() && !self.dirty() && edit::stamp(&self.path) != self.stamp.get() {
+            self.reload();
+        } else {
+            self.show(plan);
+        }
+    }
+
+    pub fn redo(&self) {
+        if self.saving.get() {
+            return;
+        }
+        let plan = self.history.borrow_mut().redo().cloned();
+        self.show(plan);
+    }
+
+    /// Save over the file itself, then run `then` if it worked.
+    pub fn save(&self, then: impl FnOnce() + 'static) {
+        let Some(plan) = self.plan() else { return };
+        *self.after_save.borrow_mut() = Some(Box::new(then));
+        self.saving.set(true);
+        self.send(Request::Save {
+            plan,
+            to: self.path.clone(),
+            expect: self.stamp.get(),
+        });
+    }
+
+    /// Write `plan` to another file; the open one stays as it is.
+    pub fn save_as(&self, plan: Plan, to: PathBuf) {
+        if to == self.path {
+            self.save(|| ());
+        } else {
+            self.send(Request::Save {
+                plan,
+                to,
+                expect: None,
+            });
+        }
+    }
+
+    fn reload(self: &Rc<Self>) {
+        for pane in self.live_panes() {
+            pane.before_reload();
+        }
+        self.start();
     }
 
     /// Reload when another program changes the file, once it has gone quiet.
@@ -111,11 +208,16 @@ impl Doc {
             glib::timeout_add_local_once(Duration::from_millis(400), move || {
                 let Some(doc) = doc.upgrade() else { return };
                 doc.reload_due.set(false);
-                if doc.path.is_file() {
+                // Our own save leaves the stamp matching.
+                if !doc.path.is_file() || edit::stamp(&doc.path) == doc.stamp.get() {
+                    return;
+                }
+                if doc.dirty() {
                     for pane in doc.live_panes() {
-                        pane.before_reload();
+                        pane.message("changed on disk · Ctrl+Shift+S saves your version elsewhere");
                     }
-                    doc.start();
+                } else {
+                    doc.reload();
                 }
             });
         });
@@ -205,6 +307,10 @@ impl Doc {
             Reply::NeedPassword { wrong } => self.set_status(Status::Password { wrong }),
             Reply::Failed(why) => self.set_status(Status::Failed(why)),
             Reply::Opened { sizes, outline } => {
+                if self.history.borrow().current().is_none() {
+                    self.history.borrow_mut().reset(sizes.len());
+                }
+                self.forget_renders();
                 *self.sizes.borrow_mut() = Rc::new(sizes);
                 *self.outline.borrow_mut() = Rc::new(outline);
                 self.set_status(Status::Ready);
@@ -232,6 +338,8 @@ impl Doc {
                             pane.rendered();
                         }
                     }
+                    // Asked for before an edit took pages away.
+                    Err(_) if job.page >= self.sizes.borrow().len() => {}
                     Err(why) => {
                         self.failed.borrow_mut().insert(job);
                         for pane in &panes {
@@ -262,6 +370,35 @@ impl Doc {
             }
             Reply::Links { page, links } => {
                 self.links.borrow_mut().insert(page, links);
+            }
+            Reply::EditFailed(why) => {
+                self.history.borrow_mut().undo();
+                for pane in &panes {
+                    pane.update_status();
+                    pane.message(&why);
+                }
+            }
+            Reply::Saved { to, pages, result } => {
+                let own = to == self.path;
+                let then = own.then(|| self.after_save.borrow_mut().take()).flatten();
+                let text = match &result {
+                    Ok(()) => format!("saved {pages} pages to {}", to.display()),
+                    Err(why) => format!("not saved: {why}"),
+                };
+                if own {
+                    self.saving.set(false);
+                }
+                if own && result.is_ok() {
+                    self.history.borrow_mut().reset(pages);
+                    self.stamp.set(edit::stamp(&self.path));
+                }
+                for pane in &panes {
+                    pane.update_status();
+                    pane.message(&text);
+                }
+                if let (Some(then), true) = (then, result.is_ok()) {
+                    then();
+                }
             }
         }
     }

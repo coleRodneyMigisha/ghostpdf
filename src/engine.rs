@@ -41,6 +41,16 @@ unsafe extern "C" {
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
+    fn gp_append(d: *mut RawDoc, path: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
+    fn gp_arrange(
+        d: *mut RawDoc,
+        pages: *const c_int,
+        turns: *const c_uchar,
+        n: c_int,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn gp_save(d: *mut RawDoc, path: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
     fn gp_outline(d: *mut RawDoc, cb: OutlineCb, user: *mut c_void);
     fn gp_links(d: *mut RawDoc, number: c_int, cb: LinkCb, user: *mut c_void);
     fn gp_search(
@@ -357,6 +367,53 @@ impl Document {
             };
         }
         out
+    }
+}
+
+fn c_path(path: &Path) -> Result<CString, String> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| "bad path".to_string())
+}
+
+/// Page edits change the copy in memory; `save` writes it out.
+impl Document {
+    /// Add every page of another PDF to the end. Returns how many.
+    pub fn append(&self, path: &Path) -> Result<usize, String> {
+        let path = c_path(path)?;
+        let mut err = ErrBuf::new();
+        // SAFETY: valid NUL-terminated path and error buffer.
+        let n = unsafe { gp_append(self.raw.as_ptr(), path.as_ptr(), err.ptr(), err.len()) };
+        usize::try_from(n).map_err(|_| err.message())
+    }
+
+    /// Keep the listed pages, in that order, each with its quarter turns.
+    pub fn arrange(&self, order: &[(usize, u8)]) -> Result<(), String> {
+        let count = self.page_count()?;
+        if order.is_empty() || order.iter().any(|&(page, _)| page >= count) {
+            return Err("no such page".into());
+        }
+        let pages: Vec<c_int> = order.iter().map(|&(page, _)| page as c_int).collect();
+        let turns: Vec<u8> = order.iter().map(|&(_, turn)| turn % 4).collect();
+        let mut err = ErrBuf::new();
+        // SAFETY: both arrays hold `pages.len()` entries.
+        let ok = unsafe {
+            gp_arrange(
+                self.raw.as_ptr(),
+                pages.as_ptr(),
+                turns.as_ptr(),
+                pages.len() as c_int,
+                err.ptr(),
+                err.len(),
+            )
+        };
+        if ok != 0 { Ok(()) } else { Err(err.message()) }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let path = c_path(path)?;
+        let mut err = ErrBuf::new();
+        // SAFETY: valid NUL-terminated path and error buffer.
+        let ok = unsafe { gp_save(self.raw.as_ptr(), path.as_ptr(), err.ptr(), err.len()) };
+        if ok != 0 { Ok(()) } else { Err(err.message()) }
     }
 }
 

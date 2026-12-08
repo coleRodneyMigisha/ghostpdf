@@ -4,6 +4,8 @@ use super::doc::Doc;
 use super::pane::Pane;
 use super::panel::Panel;
 use ghostpdf::config::Config;
+use ghostpdf::edit::Plan;
+use ghostpdf::engine::Document;
 use ghostpdf::state::{self, State};
 use ghostpdf::theme::{Rgb, Theme};
 use gtk4::prelude::*;
@@ -162,6 +164,7 @@ impl App {
             holder,
             panes: RefCell::default(),
             focus: RefCell::default(),
+            closing_anyway: Cell::new(false),
         });
         let first = Pane::new(&win);
         first.view.start_zoom(self.state.borrow().zoom);
@@ -196,6 +199,7 @@ pub struct Win {
     holder: gtk4::Box,
     pub panes: RefCell<Vec<Rc<Pane>>>,
     focus: RefCell<Weak<Pane>>,
+    closing_anyway: Cell<bool>,
 }
 
 impl Win {
@@ -228,9 +232,21 @@ impl Win {
         self.window.add_controller(keys);
         let win = Rc::downgrade(self);
         self.window.connect_close_request(move |_| {
-            if let Some(win) = win.upgrade() {
-                win.closing();
+            let Some(win) = win.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let unsaved = win.unsaved();
+            if !win.closing_anyway.get() && !unsaved.is_empty() {
+                let again = Rc::downgrade(&win);
+                win.ask_to_save(unsaved, move || {
+                    if let Some(win) = again.upgrade() {
+                        win.closing_anyway.set(true);
+                        win.window.close();
+                    }
+                });
+                return glib::Propagation::Stop;
             }
+            win.closing();
             glib::Propagation::Proceed
         });
     }
@@ -244,6 +260,269 @@ impl Win {
             app.windows.borrow_mut().retain(|w| !Rc::ptr_eq(w, self));
             app.save();
         }
+    }
+
+    /// Documents with edits that closing this window would lose.
+    fn unsaved(&self) -> Vec<Rc<Doc>> {
+        let mut docs: Vec<Rc<Doc>> = Vec::new();
+        for doc in self.panes.borrow().iter().filter_map(|p| p.doc()) {
+            if doc.dirty()
+                && !self.shown_elsewhere(&doc)
+                && !docs.iter().any(|d| Rc::ptr_eq(d, &doc))
+            {
+                docs.push(doc);
+            }
+        }
+        docs
+    }
+
+    fn shown_elsewhere(&self, doc: &Rc<Doc>) -> bool {
+        let Some(app) = self.app.upgrade() else {
+            return false;
+        };
+        let windows = app.windows.borrow();
+        let mut others = windows
+            .iter()
+            .filter(|w| !std::ptr::eq(Rc::as_ptr(w), self));
+        others.any(|w| {
+            let panes = w.panes.borrow();
+            panes
+                .iter()
+                .any(|p| p.doc().is_some_and(|d| Rc::ptr_eq(&d, doc)))
+        })
+    }
+
+    /// Save, discard or stay. `then` runs once nothing is left to lose.
+    fn ask_to_save(self: &Rc<Self>, mut docs: Vec<Rc<Doc>>, then: impl FnOnce() + 'static) {
+        let Some(doc) = docs.pop() else {
+            then();
+            return;
+        };
+        let name = doc
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        let dialog = gtk4::AlertDialog::builder()
+            .message(format!("Save page edits to {}?", name.unwrap_or_default()))
+            .buttons(["Cancel", "Discard", "Save"])
+            .cancel_button(0)
+            .default_button(2)
+            .modal(true)
+            .build();
+        let win = Rc::downgrade(self);
+        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |answer| {
+            let Some(win) = win.upgrade() else { return };
+            match answer {
+                Ok(1) => win.ask_to_save(docs, then),
+                Ok(2) => {
+                    let win = Rc::downgrade(&win);
+                    doc.save(move || {
+                        if let Some(win) = win.upgrade() {
+                            win.ask_to_save(docs, then);
+                        }
+                    });
+                }
+                _ => {}
+            }
+        });
+    }
+
+    /// Run `then` now, or after asking, if replacing this pane's file would lose edits.
+    fn leaving(self: &Rc<Self>, pane: &Rc<Pane>, then: impl FnOnce() + 'static) {
+        let only = pane.doc().filter(|doc| {
+            let here = self.panes.borrow();
+            let again = here
+                .iter()
+                .any(|p| !Rc::ptr_eq(p, pane) && p.doc().is_some_and(|d| Rc::ptr_eq(&d, doc)));
+            doc.dirty() && !again && !self.shown_elsewhere(doc)
+        });
+        self.ask_to_save(only.into_iter().collect(), then);
+    }
+
+    /// Pages deliberately selected: the thumbnails have the keyboard, or there
+    /// are several. One merely clicked to jump to does not count.
+    fn selection(&self, pane: &Pane) -> Vec<usize> {
+        if !self.panel_follows(pane) {
+            return Vec::new();
+        }
+        let chosen = self.panel.chosen();
+        if self.panel.in_pages() || chosen.len() > 1 {
+            chosen
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The pages an edit applies to: the selection, or the one in view.
+    fn targets(&self, pane: &Pane) -> Vec<usize> {
+        let chosen = self.selection(pane);
+        if chosen.is_empty() {
+            vec![pane.view.current_page()]
+        } else {
+            chosen
+        }
+    }
+
+    /// The document and its page list, if its pages can be edited.
+    fn editable(&self, pane: &Rc<Pane>) -> Option<(Rc<Doc>, Plan)> {
+        let doc = pane.doc()?;
+        let pdf = doc
+            .path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if !pdf {
+            pane.message("page editing works on PDF files only");
+            return None;
+        }
+        let plan = doc.plan()?;
+        Some((doc, plan))
+    }
+
+    fn change(&self, pane: &Rc<Pane>, doc: &Doc, plan: Plan, chosen: &[usize]) {
+        self.panel.set_chosen(chosen);
+        doc.apply(plan);
+        pane.update_status();
+    }
+
+    fn remove_pages(&self, pane: &Rc<Pane>) {
+        let Some((doc, plan)) = self.editable(pane) else {
+            return;
+        };
+        let targets = self.targets(pane);
+        match plan.remove(&targets) {
+            Some(less) => {
+                self.change(pane, &doc, less, &[]);
+                pane.message(&format!(
+                    "removed {} · Ctrl+Z undoes, Ctrl+S saves",
+                    count(targets.len())
+                ));
+            }
+            None => pane.message("a PDF needs at least one page"),
+        }
+    }
+
+    fn rotate_pages(&self, pane: &Rc<Pane>) {
+        if let Some((doc, plan)) = self.editable(pane) {
+            let targets = self.targets(pane);
+            let keep = self.selection(pane);
+            self.change(pane, &doc, plan.rotate(&targets), &keep);
+        }
+    }
+
+    pub fn move_pages(&self, pane: &Rc<Pane>, pages: &[usize], before: usize) {
+        if let Some((doc, plan)) = self.editable(pane) {
+            let (moved, landed) = plan.move_to(pages, before);
+            if moved != plan {
+                self.change(pane, &doc, moved, &landed);
+            }
+        }
+    }
+
+    /// Choose PDFs and insert them after the chosen pages.
+    fn merge(self: &Rc<Self>, pane: &Rc<Pane>) {
+        if self.editable(pane).is_none() {
+            return;
+        }
+        let after = self.targets(pane).last().map_or(0, |p| p + 1);
+        let dialog = self.file_dialog("Merge after the selected page", &["pdf"], pane);
+        let (win, pane) = (Rc::downgrade(self), Rc::downgrade(pane));
+        dialog.open_multiple(Some(&self.window), gio::Cancellable::NONE, move |result| {
+            let (Some(win), Some(pane), Ok(files)) = (win.upgrade(), pane.upgrade(), result) else {
+                return;
+            };
+            let paths = files
+                .iter::<gio::File>()
+                .filter_map(|f| f.ok().and_then(|f| f.path()));
+            win.merge_files(&pane, after, paths.collect());
+        });
+    }
+
+    fn merge_files(&self, pane: &Rc<Pane>, after: usize, paths: Vec<PathBuf>) {
+        let Some((doc, mut plan)) = self.editable(pane) else {
+            return;
+        };
+        let mut at = after.min(plan.pages.len());
+        let first = at;
+        for path in paths {
+            let pages = Document::open(&path).and_then(|d| {
+                if d.needs_password() {
+                    Err("it is password-protected".into())
+                } else {
+                    d.page_count()
+                }
+            });
+            match pages {
+                Ok(n) => {
+                    plan = plan.merge(at, path, n);
+                    at += n;
+                }
+                Err(why) => pane.message(&format!("cannot merge {}: {why}", path.display())),
+            }
+        }
+        if at > first {
+            let added: Vec<usize> = (first..at).collect();
+            self.change(pane, &doc, plan, &added);
+            pane.message(&format!(
+                "added {} · Ctrl+Z undoes, Ctrl+S saves",
+                count(added.len())
+            ));
+        }
+    }
+
+    fn save(&self, pane: &Rc<Pane>) {
+        if let Some(doc) = pane.doc() {
+            if doc.dirty() {
+                doc.save(|| ());
+            } else {
+                pane.message("nothing to save");
+            }
+        }
+    }
+
+    /// The chosen pages, or the whole edited file, into a new file.
+    fn save_as(self: &Rc<Self>, pane: &Rc<Pane>) {
+        let Some((doc, plan)) = self.editable(pane) else {
+            return;
+        };
+        let chosen = self.selection(pane);
+        let (plan, title, tag) = if chosen.is_empty() {
+            (plan, "Save a copy".to_string(), "copy")
+        } else {
+            let title = format!("Save {} as", count(chosen.len()));
+            (plan.only(&chosen), title, "pages")
+        };
+        let dialog = self.file_dialog(&title, &["pdf"], pane);
+        let stem = doc
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned());
+        dialog.set_initial_name(Some(&format!("{}-{tag}.pdf", stem.unwrap_or_default())));
+        dialog.save(Some(&self.window), gio::Cancellable::NONE, move |result| {
+            if let Some(to) = result.ok().and_then(|f| f.path()) {
+                doc.save_as(plan, to);
+            }
+        });
+    }
+
+    fn file_dialog(&self, title: &str, suffixes: &[&str], pane: &Pane) -> gtk4::FileDialog {
+        let filter = gtk4::FileFilter::new();
+        filter.set_name(Some("Documents"));
+        for suffix in suffixes {
+            filter.add_suffix(suffix);
+        }
+        let filters = gio::ListStore::new::<gtk4::FileFilter>();
+        filters.append(&filter);
+        let dialog = gtk4::FileDialog::builder()
+            .title(title)
+            .filters(&filters)
+            .build();
+        if let Some(dir) = pane
+            .doc()
+            .and_then(|d| d.path.parent().map(Path::to_path_buf))
+        {
+            dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
+        }
+        dialog
     }
 
     pub fn theme(&self) -> Theme {
@@ -331,9 +610,15 @@ impl Win {
     }
 
     /// Open a file in the focused pane.
-    pub fn open(&self, path: &Path) {
+    pub fn open(self: &Rc<Self>, path: &Path) {
         if let Some(pane) = self.focused_pane() {
-            self.load(&pane, path);
+            let (win, path) = (Rc::downgrade(self), path.to_path_buf());
+            let target = pane.clone();
+            self.leaving(&pane, move || {
+                if let Some(win) = win.upgrade() {
+                    win.load(&target, &path);
+                }
+            });
         }
     }
 
@@ -398,6 +683,15 @@ impl Win {
             self.window.close();
             return;
         }
+        let (win, target) = (Rc::downgrade(self), pane.clone());
+        self.leaving(&pane, move || {
+            if let Some(win) = win.upgrade() {
+                win.remove_pane(&target);
+            }
+        });
+    }
+
+    fn remove_pane(self: &Rc<Self>, pane: &Rc<Pane>) {
         let Some(paned) = pane.root.parent().and_downcast::<gtk4::Paned>() else {
             return;
         };
@@ -411,7 +705,7 @@ impl Win {
         paned.set_start_child(gtk4::Widget::NONE);
         paned.set_end_child(gtk4::Widget::NONE);
         replace(&paned, &sibling);
-        self.panes.borrow_mut().retain(|p| !Rc::ptr_eq(p, &pane));
+        self.panes.borrow_mut().retain(|p| !Rc::ptr_eq(p, pane));
         let next = self.panes.borrow().last().cloned();
         if let Some(next) = next {
             next.view.area.grab_focus();
@@ -483,24 +777,10 @@ impl Win {
     }
 
     fn choose_file(self: &Rc<Self>) {
-        let filter = gtk4::FileFilter::new();
-        filter.set_name(Some("Documents"));
-        for suffix in ["pdf", "html", "htm", "xhtml", "epub"] {
-            filter.add_suffix(suffix);
-        }
-        let filters = gio::ListStore::new::<gtk4::FileFilter>();
-        filters.append(&filter);
-        let dialog = gtk4::FileDialog::builder()
-            .title("Open")
-            .filters(&filters)
-            .build();
-        if let Some(dir) = self
-            .focused_pane()
-            .and_then(|p| p.doc())
-            .and_then(|d| d.path.parent().map(Path::to_path_buf))
-        {
-            dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
-        }
+        let Some(pane) = self.focused_pane() else {
+            return;
+        };
+        let dialog = self.file_dialog("Open", &["pdf", "html", "htm", "xhtml", "epub"], &pane);
         let win = Rc::downgrade(self);
         dialog.open(Some(&self.window), gio::Cancellable::NONE, move |result| {
             if let (Some(win), Ok(file)) = (win.upgrade(), result)
@@ -550,6 +830,29 @@ impl Win {
                 K::g => pane.ask_page(),
                 K::i => self.toggle_dark(),
                 K::c if !typing => return view.copy(),
+                K::s if shift => self.save_as(&pane),
+                K::s => self.save(&pane),
+                K::m => self.merge(&pane),
+                K::r => self.rotate_pages(&pane),
+                K::z if !typing => {
+                    if let Some(doc) = pane.doc() {
+                        self.panel.clear_chosen();
+                        if shift {
+                            doc.redo()
+                        } else {
+                            doc.undo()
+                        }
+                        pane.update_status();
+                    }
+                }
+                K::y if !typing => {
+                    if let Some(doc) = pane.doc() {
+                        self.panel.clear_chosen();
+                        doc.redo();
+                        pane.update_status();
+                    }
+                }
+                K::a if self.panel.in_pages() => self.panel.choose_all(),
                 K::plus | K::equal | K::KP_Add => view.set_zoom(&pane, view.zoom() * 1.15),
                 K::minus | K::KP_Subtract => view.set_zoom(&pane, view.zoom() / 1.15),
                 K::_0 | K::KP_0 => view.set_zoom(&pane, 1.0),
@@ -566,6 +869,20 @@ impl Win {
         }
         if typing {
             return false;
+        }
+        if self.panel.in_pages() {
+            match key {
+                K::Up => self.panel.step(-1, shift),
+                K::Down => self.panel.step(1, shift),
+                K::Delete | K::KP_Delete | K::BackSpace => self.remove_pages(&pane),
+                K::Escape if self.panel.clear_chosen() => {}
+                K::Escape => {
+                    view.area.grab_focus();
+                }
+                K::Tab => self.panel.toggle_tab(),
+                _ => return false,
+            }
+            return true;
         }
         if self.panel.has_focus() {
             return match key {
@@ -597,6 +914,14 @@ impl Win {
             _ => return false,
         }
         true
+    }
+}
+
+fn count(pages: usize) -> String {
+    if pages == 1 {
+        "1 page".into()
+    } else {
+        format!("{pages} pages")
     }
 }
 

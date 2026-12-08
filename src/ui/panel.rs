@@ -7,7 +7,8 @@ use ghostpdf::layout::Layout;
 use ghostpdf::worker::Job;
 use gtk4::prelude::*;
 use gtk4::{cairo, gdk, glib, pango};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::{Rc, Weak};
 
 const THUMB: f64 = 120.0;
@@ -27,7 +28,14 @@ pub struct Panel {
     layout: RefCell<Option<Layout>>,
     sizes: RefCell<Rc<Vec<(f32, f32)>>>,
     outline: RefCell<Rc<Vec<Heading>>>,
-    current: std::cell::Cell<usize>,
+    current: Cell<usize>,
+    /// Pages chosen for editing.
+    chosen: RefCell<BTreeSet<usize>>,
+    /// Where a Shift selection starts, and where the keyboard is.
+    anchor: Cell<usize>,
+    cursor: Cell<usize>,
+    /// Where dragged pages would land.
+    drop_at: Cell<Option<usize>>,
 }
 
 impl Panel {
@@ -83,7 +91,11 @@ impl Panel {
             layout: RefCell::default(),
             sizes: RefCell::default(),
             outline: RefCell::default(),
-            current: Default::default(),
+            current: Cell::default(),
+            chosen: RefCell::default(),
+            anchor: Cell::default(),
+            cursor: Cell::default(),
+            drop_at: Cell::default(),
         });
         panel.connect();
         panel
@@ -132,20 +144,43 @@ impl Panel {
             glib::Propagation::Stop
         });
         self.area.add_controller(scroll);
-        let click = gtk4::GestureClick::new();
+        // A press and release chooses a page; a drag moves the chosen ones.
+        let drag = gtk4::GestureDrag::new();
         let weak = Rc::downgrade(self);
-        click.connect_released(move |_, _, _, y| {
-            let Some(panel) = weak.upgrade() else { return };
-            let page = {
-                let layout = panel.layout.borrow();
-                let Some(layout) = layout.as_ref() else {
-                    return;
-                };
-                layout.page_at((y + panel.adj.value() - TOP).max(0.0))
+        drag.connect_drag_update(move |g, _, dy| {
+            let (Some(panel), Some((_, y))) = (weak.upgrade(), g.start_point()) else {
+                return;
             };
-            panel.jump(page);
+            if dy.abs() > 8.0 {
+                if let Some(page) = panel.page_under(y)
+                    && !panel.chosen.borrow().contains(&page)
+                {
+                    panel.choose(page, false, false);
+                }
+                panel.drop_at.set(panel.slot_at(y + dy));
+                panel.area.queue_draw();
+            }
         });
-        self.area.add_controller(click);
+        let weak = Rc::downgrade(self);
+        drag.connect_drag_end(move |g, _, _| {
+            let (Some(panel), Some((_, y))) = (weak.upgrade(), g.start_point()) else {
+                return;
+            };
+            panel.area.grab_focus();
+            if let Some(before) = panel.drop_at.take() {
+                panel.move_chosen(before);
+            } else if let Some(page) = panel.page_under(y) {
+                let mods = g.current_event_state();
+                let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+                let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                panel.choose(page, ctrl, shift);
+                if !ctrl && !shift {
+                    panel.jump(page);
+                }
+            }
+            panel.area.queue_draw();
+        });
+        self.area.add_controller(drag);
         let weak = Rc::downgrade(self);
         self.list.connect_row_activated(move |_, row| {
             let Some(panel) = weak.upgrade() else { return };
@@ -158,6 +193,98 @@ impl Panel {
                 panel.jump(page);
             }
         });
+    }
+
+    fn page_under(&self, y: f64) -> Option<usize> {
+        let layout = self.layout.borrow();
+        let layout = layout.as_ref()?;
+        Some(layout.page_at((y + self.adj.value() - TOP).max(0.0)))
+    }
+
+    /// The gap between pages nearest to `y`, as the page it precedes.
+    fn slot_at(&self, y: f64) -> Option<usize> {
+        let page = self.page_under(y)?;
+        let layout = self.layout.borrow();
+        let layout = layout.as_ref()?;
+        let middle = TOP + layout.top(page) + layout.height(page) / 2.0 - self.adj.value();
+        Some(if y > middle { page + 1 } else { page })
+    }
+
+    /// Choose a page: alone, added or removed (Ctrl), or up to it (Shift).
+    fn choose(&self, page: usize, toggle: bool, extend: bool) {
+        let mut chosen = self.chosen.borrow_mut();
+        if extend {
+            let from = self.anchor.get();
+            *chosen = (from.min(page)..=from.max(page)).collect();
+        } else if toggle {
+            if !chosen.remove(&page) {
+                chosen.insert(page);
+            }
+            self.anchor.set(page);
+        } else {
+            *chosen = BTreeSet::from([page]);
+            self.anchor.set(page);
+        }
+        self.cursor.set(page);
+        self.area.queue_draw();
+    }
+
+    /// Arrow keys in the thumbnails.
+    pub fn step(&self, by: isize, extend: bool) {
+        let count = self.sizes.borrow().len();
+        if count == 0 {
+            return;
+        }
+        let from = if self.chosen.borrow().is_empty() {
+            self.current.get()
+        } else {
+            self.cursor.get()
+        };
+        let page = from.saturating_add_signed(by).min(count - 1);
+        self.choose(page, false, extend);
+        self.jump(page);
+    }
+
+    pub fn choose_all(&self) {
+        *self.chosen.borrow_mut() = (0..self.sizes.borrow().len()).collect();
+        self.area.queue_draw();
+    }
+
+    pub fn clear_chosen(&self) -> bool {
+        let had = !self.chosen.borrow().is_empty();
+        self.chosen.borrow_mut().clear();
+        self.area.queue_draw();
+        had
+    }
+
+    pub fn chosen(&self) -> Vec<usize> {
+        let shown = self.root.is_visible();
+        let count = self.sizes.borrow().len();
+        let chosen = self.chosen.borrow();
+        chosen
+            .iter()
+            .copied()
+            .filter(|&p| shown && p < count)
+            .collect()
+    }
+
+    pub fn set_chosen(&self, pages: &[usize]) {
+        *self.chosen.borrow_mut() = pages.iter().copied().collect();
+    }
+
+    fn move_chosen(&self, before: usize) {
+        let Some(pane) = self.pane.borrow().upgrade() else {
+            return;
+        };
+        let Some(win) = pane.win.upgrade() else {
+            return;
+        };
+        win.move_pages(&pane, &self.chosen(), before);
+    }
+
+    /// True while the thumbnails have the keyboard.
+    pub fn in_pages(&self) -> bool {
+        self.area.has_focus()
     }
 
     fn jump(&self, page: usize) {
@@ -206,7 +333,6 @@ impl Panel {
             *self.layout.borrow_mut() =
                 (!sizes.is_empty()).then(|| Layout::new(&sizes, THUMB, 1.0, UNDER));
             *self.sizes.borrow_mut() = sizes;
-            self.adj.set_value(0.0);
         }
         self.configure();
         self.page_changed(pane.view.current_page());
@@ -367,6 +493,19 @@ impl Panel {
                     let _ = cr.paint();
                 }
                 let _ = cr.restore();
+            }
+            if self.chosen.borrow().contains(&page) {
+                set(theme.accent);
+                cr.set_line_width(3.0);
+                cr.rectangle(x - 1.5, y - 1.5, THUMB + 3.0, h + 3.0);
+                let _ = cr.stroke();
+            }
+            if self.drop_at.get() == Some(page) || self.drop_at.get() == Some(page + 1) {
+                set(theme.mark);
+                let above = self.drop_at.get() == Some(page);
+                let line = if above { y - 6.0 } else { y + h + UNDER - 7.0 };
+                cr.rectangle(x - 10.0, line, THUMB + 20.0, 3.0);
+                let _ = cr.fill();
             }
             let current = page == self.current.get();
             if current {

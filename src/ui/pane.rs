@@ -50,6 +50,7 @@ pub struct Pane {
     notice: Cell<Notice>,
     path_label: gtk4::Label,
     dark_label: gtk4::Label,
+    unsaved_label: gtk4::Label,
     zoom_label: gtk4::Label,
     page_label: gtk4::Label,
     page_entry: gtk4::Entry,
@@ -86,6 +87,8 @@ impl Pane {
         path_label.set_hexpand(true);
         let dark_label = gtk4::Label::new(Some("dark"));
         dark_label.add_css_class("mode");
+        let unsaved_label = gtk4::Label::new(Some("unsaved"));
+        unsaved_label.add_css_class("unsaved");
         let zoom_label = gtk4::Label::new(None);
         let page_label = gtk4::Label::new(None);
         page_label.add_css_class("mode");
@@ -93,7 +96,7 @@ impl Pane {
         page_entry.set_width_chars(6);
         page_entry.set_input_purpose(gtk4::InputPurpose::Digits);
         page_entry.set_visible(false);
-        for w in [&path_label, &dark_label, &zoom_label] {
+        for w in [&path_label, &unsaved_label, &dark_label, &zoom_label] {
             status.append(w);
         }
         status.append(&page_entry);
@@ -115,6 +118,7 @@ impl Pane {
             notice: Cell::default(),
             path_label,
             dark_label,
+            unsaved_label,
             zoom_label,
             page_label,
             page_entry,
@@ -273,6 +277,8 @@ impl Pane {
             .set_text(path.as_deref().unwrap_or("Ctrl+O to open a file"));
         let dark = self.win.upgrade().is_some_and(|w| w.dark_pages());
         self.dark_label.set_visible(dark);
+        self.unsaved_label
+            .set_visible(self.doc().is_some_and(|d| d.dirty()));
         let count = self.view.page_count();
         self.zoom_label
             .set_text(&format!("{:.0}%", self.view.zoom() * 100.0));

@@ -3,6 +3,7 @@
 pub mod cache;
 pub mod config;
 mod dark;
+pub mod edit;
 pub mod engine;
 pub mod layout;
 pub mod state;

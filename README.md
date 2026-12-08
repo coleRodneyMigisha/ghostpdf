@@ -1,7 +1,7 @@
 # ghostpdf
 
-A lightweight, keyboard-first PDF viewer for Linux, in the same family as
-[ghostmd](https://github.com/coleRodneyMigisha/ghostmd). Editing is not built yet.
+A lightweight, keyboard-first PDF viewer and page editor for Linux, in the same
+family as [ghostmd](https://github.com/coleRodneyMigisha/ghostmd).
 
 ## Install (no sudo beyond the one library)
 
@@ -47,6 +47,24 @@ only: there is no JavaScript and only simple styling.
 
 A file changed by another program reloads by itself. Links to web and mail
 addresses open in your default application; other link types are not opened.
+
+## Editing pages
+
+Open the thumbnails (Ctrl+B) to select pages: click, Ctrl+click to add,
+Shift+click or Shift+arrows for a range, Ctrl+A for all. Drag to reorder.
+
+| Key | Action |
+|---|---|
+| Delete | remove the selected pages (with the thumbnails focused) |
+| Ctrl+M | merge other PDFs in after the selected page |
+| Ctrl+R | turn the selected page, or the one in view, a quarter right |
+| Ctrl+Z, Ctrl+Shift+Z | undo, redo |
+| Ctrl+S | save |
+| Ctrl+Shift+S | save the selected pages, or a copy of the file, elsewhere |
+
+Nothing is written until you save. Saving replaces the file in one step, refuses
+if another program changed it meanwhile, and really deletes removed pages. A
+saved file keeps its bookmarks but loses its accessibility structure tags.
 
 ## Settings
 

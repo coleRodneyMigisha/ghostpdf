@@ -1,6 +1,7 @@
 /* The only code that touches MuPDF. MuPDF reports errors with longjmp (fz_try /
  * fz_catch), which must never cross a Rust frame, so every call is caught here. */
 #include <mupdf/fitz.h>
+#include <mupdf/pdf.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -263,4 +264,91 @@ void gp_select(gp_doc *d, int number, float ax, float ay, float bx, float by, gp
         fz_drop_page(d->ctx, page);
     }
     fz_catch(d->ctx) {}
+}
+
+/* ---- page edits, on the copy in memory ---- */
+
+static pdf_document *gp_pdf(gp_doc *d)
+{
+    pdf_document *pdf = pdf_specifics(d->ctx, d->doc);
+    if (!pdf)
+        fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "page editing works on PDF files only");
+    return pdf;
+}
+
+/* Copy every page of another PDF onto the end. Returns how many, or -1. */
+int gp_append(gp_doc *d, const char *path, char *err, size_t errlen)
+{
+    pdf_document *other = NULL;
+    pdf_graft_map *map = NULL;
+    int added = -1;
+    fz_var(other);
+    fz_var(map);
+    fz_var(added);
+    fz_try(d->ctx)
+    {
+        pdf_document *pdf = gp_pdf(d);
+        other = pdf_open_document(d->ctx, path);
+        if (pdf_needs_password(d->ctx, other))
+            fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "the file to merge is password-protected");
+        map = pdf_new_graft_map(d->ctx, pdf);
+        int n = pdf_count_pages(d->ctx, other);
+        for (int i = 0; i < n; i++)
+            pdf_graft_mapped_page(d->ctx, map, -1, other, i);
+        added = n;
+    }
+    fz_always(d->ctx)
+    {
+        pdf_drop_graft_map(d->ctx, map);
+        pdf_drop_document(d->ctx, other);
+    }
+    fz_catch(d->ctx)
+    {
+        added = -1;
+        gp_error(err, errlen, fz_caught_message(d->ctx));
+    }
+    return added;
+}
+
+/* Keep only the listed pages, in that order, each turned by `turns` quarters. */
+int gp_arrange(gp_doc *d, const int *pages, const unsigned char *turns, int n, char *err,
+               size_t errlen)
+{
+    int ok = 0;
+    fz_var(ok);
+    fz_try(d->ctx)
+    {
+        pdf_document *pdf = gp_pdf(d);
+        pdf_rearrange_pages(d->ctx, pdf, n, pages, PDF_CLEAN_STRUCTURE_DROP);
+        for (int i = 0; i < n; i++) {
+            if (!turns[i])
+                continue;
+            pdf_obj *page = pdf_lookup_page_obj(d->ctx, pdf, i);
+            int was = pdf_to_int(d->ctx, pdf_dict_get_inheritable(d->ctx, page, PDF_NAME(Rotate)));
+            pdf_dict_put_int(d->ctx, page, PDF_NAME(Rotate), (was + 90 * turns[i]) % 360);
+        }
+        ok = 1;
+    }
+    fz_catch(d->ctx) gp_error(err, errlen, fz_caught_message(d->ctx));
+    return ok;
+}
+
+/* Write the whole document anew, so removed pages are really gone. */
+int gp_save(gp_doc *d, const char *path, char *err, size_t errlen)
+{
+    int ok = 0;
+    fz_var(ok);
+    fz_try(d->ctx)
+    {
+        pdf_document *pdf = gp_pdf(d);
+        pdf_write_options options = pdf_default_write_options;
+        options.do_garbage = 3;
+        options.do_compress = 1;
+        options.do_compress_images = 1;
+        options.do_compress_fonts = 1;
+        pdf_save_document(d->ctx, pdf, path, &options);
+        ok = 1;
+    }
+    fz_catch(d->ctx) gp_error(err, errlen, fz_caught_message(d->ctx));
+    return ok;
 }

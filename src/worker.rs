@@ -2,6 +2,7 @@
 //! Renders are a replaceable wish list, so scrolling past a page drops it.
 
 use crate::dark;
+use crate::edit::{self, Plan, Stamp};
 use crate::engine::{Bitmap, Document, Heading, Link, Rect, Selection};
 use crate::theme::Rgb;
 use std::path::PathBuf;
@@ -40,6 +41,15 @@ pub enum Request {
         b: (f32, f32),
     },
     Links(usize),
+    /// Show the file with this plan applied. Answered with `Opened`.
+    Edit(Plan),
+    /// Write the file with `plan` applied to `to`. With `expect`, only if the
+    /// file there is still the one that was read.
+    Save {
+        plan: Plan,
+        to: PathBuf,
+        expect: Option<Stamp>,
+    },
 }
 
 pub enum Reply {
@@ -69,6 +79,13 @@ pub enum Reply {
     Links {
         page: usize,
         links: Vec<Link>,
+    },
+    /// An edit could not be applied; the view is unchanged.
+    EditFailed(String),
+    Saved {
+        to: PathBuf,
+        pages: usize,
+        result: Result<(), String>,
     },
 }
 
@@ -106,7 +123,8 @@ struct Search {
 
 fn run(path: PathBuf, requests: &mpsc::Receiver<Request>, replies: &async_channel::Sender<Reply>) {
     let send = |r| replies.send_blocking(r).is_ok();
-    let doc = match Document::open(&path) {
+    let mut password = None;
+    let mut doc = match Document::open(&path) {
         Ok(doc) => doc,
         Err(e) => {
             send(Reply::Failed(e));
@@ -117,7 +135,10 @@ fn run(path: PathBuf, requests: &mpsc::Receiver<Request>, replies: &async_channe
         send(Reply::NeedPassword { wrong: false });
         loop {
             match requests.recv() {
-                Ok(Request::Password(p)) if doc.authenticate(&p) => break,
+                Ok(Request::Password(p)) if doc.authenticate(&p) => {
+                    password = Some(p);
+                    break;
+                }
                 Ok(Request::Password(_)) => {
                     send(Reply::NeedPassword { wrong: true });
                 }
@@ -137,16 +158,10 @@ fn run(path: PathBuf, requests: &mpsc::Receiver<Request>, replies: &async_channe
             return;
         }
     };
-    // A damaged page keeps its place at A4 size and reports itself when drawn.
-    let sizes = (0..count)
-        .map(|i| doc.page_size(i).unwrap_or((595.0, 842.0)))
-        .collect();
-    if !send(Reply::Opened {
-        sizes,
-        outline: doc.outline(),
-    }) {
+    if !send(opened(&doc, count)) {
         return;
     }
+    let mut count = count;
 
     let mut wanted: Vec<Job> = Vec::new();
     let mut search: Option<Search> = None;
@@ -189,6 +204,26 @@ fn run(path: PathBuf, requests: &mpsc::Receiver<Request>, replies: &async_channe
                     page,
                     selection: doc.select(page, a, b),
                 }),
+                Request::Edit(plan) => match edit::build(&path, password.as_deref(), &plan) {
+                    Ok(edited) => {
+                        doc = edited;
+                        count = plan.pages.len();
+                        wanted.clear();
+                        search = None;
+                        send(opened(&doc, count))
+                    }
+                    Err(e) => send(Reply::EditFailed(e)),
+                },
+                Request::Save { plan, to, expect } => {
+                    let result = if expect.is_some() && edit::stamp(&to) != expect {
+                        Err("the file changed on disk; use Ctrl+Shift+S to save elsewhere".into())
+                    } else {
+                        edit::build(&path, password.as_deref(), &plan)
+                            .and_then(|d| edit::save(&d, &to))
+                    };
+                    let pages = plan.pages.len();
+                    send(Reply::Saved { to, pages, result })
+                }
                 Request::Links(page) => send(Reply::Links {
                     page,
                     links: doc.links(page),
@@ -228,6 +263,17 @@ fn run(path: PathBuf, requests: &mpsc::Receiver<Request>, replies: &async_channe
                 return;
             }
         }
+    }
+}
+
+fn opened(doc: &Document, count: usize) -> Reply {
+    // A damaged page keeps its place at A4 size and reports itself when drawn.
+    let sizes = (0..count)
+        .map(|i| doc.page_size(i).unwrap_or((595.0, 842.0)))
+        .collect();
+    Reply::Opened {
+        sizes,
+        outline: doc.outline(),
     }
 }
 
@@ -291,6 +337,27 @@ mod tests {
             }
         }
         assert_eq!(hits, [0]);
+    }
+
+    #[test]
+    fn edits_the_view_and_saves_only_an_unchanged_file() {
+        let file = testpdf::write("worker-edit", &[(100.0, 100.0), (200.0, 100.0)]);
+        let read = edit::stamp(&file.0);
+        let (handle, rx) = spawn(file.0.clone());
+        assert!(matches!(next(&rx), Reply::Opened { sizes, .. } if sizes.len() == 2));
+        let plan = Plan::unchanged(2).remove(&[0]).unwrap();
+        handle.send(Request::Edit(plan.clone()));
+        assert!(matches!(next(&rx), Reply::Opened { sizes, .. } if sizes == [(200.0, 100.0)]));
+
+        std::fs::write(&file.0, "someone else was here").unwrap();
+        let to = file.0.clone();
+        handle.send(Request::Save {
+            plan,
+            to,
+            expect: read,
+        });
+        assert!(matches!(next(&rx), Reply::Saved { result: Err(_), .. }));
+        assert_eq!(std::fs::read(&file.0).unwrap(), b"someone else was here");
     }
 
     #[test]
