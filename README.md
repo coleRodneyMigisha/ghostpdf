@@ -1,6 +1,6 @@
 # ghostpdf
 
-A lightweight, keyboard-first PDF viewer and page editor for Linux, in the same
+A lightweight, keyboard-first PDF viewer and editor for Linux, in the same
 family as [ghostmd](https://github.com/coleRodneyMigisha/ghostmd).
 
 ## Install (no sudo beyond the one library)
@@ -31,7 +31,7 @@ without it they show with simple styling and no JavaScript.
 | Key | Action |
 |---|---|
 | Ctrl+O | open a file |
-| Ctrl+B | side panel: page thumbnails and outline (Tab switches) |
+| Ctrl+B | side panel: thumbnails, outline and marks (Tab switches) |
 | Arrows or h j k l | scroll |
 | Space, Shift+Space, Page Up/Down | one screen |
 | Home, End | first, last page |
@@ -66,6 +66,20 @@ Shift+click or Shift+arrows for a range, Ctrl+A for all. Drag to reorder.
 Nothing is written until you save. Saving replaces the file in one step, refuses
 if another program changed it meanwhile, and really deletes removed pages. A
 saved file keeps its bookmarks but loses its accessibility structure tags.
+
+## Highlights, notes and drawings
+
+| Key | Action |
+|---|---|
+| M, U, X | highlight, underline or strike through the selected text |
+| A | a note: on the selected text, or where you click next |
+| D | draw freehand until Esc |
+| 1 2 3 4 | yellow, green, pink, blue |
+| Delete, Enter | remove or reword the mark you clicked |
+
+A small bar over a selection offers the same. Ctrl+Enter keeps a note and Esc
+drops it. The side panel's "marks" tab lists every mark in the file. Marks are
+standard PDF annotations, written when you press Ctrl+S.
 
 ## Settings
 

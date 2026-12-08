@@ -1,8 +1,10 @@
 //! One pane: a notice bar, the pages and a status line.
 
 use super::doc::{Doc, Status};
+use super::marking::{Marking, Tool};
 use super::view::View;
 use super::window::Win;
+use ghostpdf::edit::Plan;
 use ghostpdf::engine::{Rect, Selection};
 use ghostpdf::worker::{Job, Request};
 use gtk4::prelude::*;
@@ -41,6 +43,7 @@ struct Find {
 pub struct Pane {
     pub root: gtk4::Box,
     pub view: View,
+    pub marking: Marking,
     pub win: Weak<Win>,
     pub doc: RefCell<Option<Rc<Doc>>>,
     pub thumb_wants: RefCell<Vec<Job>>,
@@ -51,6 +54,7 @@ pub struct Pane {
     path_label: gtk4::Label,
     dark_label: gtk4::Label,
     unsaved_label: gtk4::Label,
+    tool_label: gtk4::Label,
     zoom_label: gtk4::Label,
     page_label: gtk4::Label,
     page_entry: gtk4::Entry,
@@ -78,6 +82,7 @@ impl Pane {
         notice_bar.append(&notice_entry);
 
         let view = View::new();
+        let marking = Marking::new(&view.overlay);
 
         let status = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
         status.add_css_class("statusline");
@@ -89,6 +94,8 @@ impl Pane {
         dark_label.add_css_class("mode");
         let unsaved_label = gtk4::Label::new(Some("unsaved"));
         unsaved_label.add_css_class("unsaved");
+        let tool_label = gtk4::Label::new(None);
+        tool_label.add_css_class("mode");
         let zoom_label = gtk4::Label::new(None);
         let page_label = gtk4::Label::new(None);
         page_label.add_css_class("mode");
@@ -96,7 +103,13 @@ impl Pane {
         page_entry.set_width_chars(6);
         page_entry.set_input_purpose(gtk4::InputPurpose::Digits);
         page_entry.set_visible(false);
-        for w in [&path_label, &unsaved_label, &dark_label, &zoom_label] {
+        for w in [
+            &path_label,
+            &tool_label,
+            &unsaved_label,
+            &dark_label,
+            &zoom_label,
+        ] {
             status.append(w);
         }
         status.append(&page_entry);
@@ -109,6 +122,7 @@ impl Pane {
         let pane = Rc::new(Pane {
             root,
             view,
+            marking,
             win: Rc::downgrade(win),
             doc: RefCell::default(),
             thumb_wants: RefCell::default(),
@@ -119,6 +133,7 @@ impl Pane {
             path_label,
             dark_label,
             unsaved_label,
+            tool_label,
             zoom_label,
             page_label,
             page_entry,
@@ -126,6 +141,7 @@ impl Pane {
             next_id: Cell::new(1),
         });
         View::connect(&pane);
+        Marking::connect(&pane);
         pane.connect_entries();
         pane.update_status();
         pane
@@ -183,6 +199,29 @@ impl Pane {
         self.doc.borrow().clone()
     }
 
+    /// The document and its edits so far, if it can be edited.
+    pub fn editable(self: &Rc<Self>) -> Option<(Rc<Doc>, Plan)> {
+        let doc = self.doc()?;
+        let pdf = doc
+            .path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if !pdf {
+            self.message("editing works on PDF files only");
+            return None;
+        }
+        let plan = doc.plan()?;
+        Some((doc, plan))
+    }
+
+    pub fn marks_listed(&self) {
+        if let Some(win) = self.win.upgrade()
+            && win.panel_follows(self)
+        {
+            win.panel.show_marks();
+        }
+    }
+
     pub fn show_doc(self: &Rc<Self>, doc: Rc<Doc>, place: Option<(usize, f64)>) {
         if let Some(old) = self.doc.borrow_mut().take() {
             old.detach(self);
@@ -212,8 +251,13 @@ impl Pane {
         win.remember(&doc.path, place);
     }
 
-    pub fn before_reload(&self) {
-        self.view.keep_place();
+    pub fn before_reload(&self, pages_move: bool) {
+        if pages_move {
+            self.view.keep_place();
+        } else {
+            self.view.clear_selection();
+        }
+        self.reset_marking();
         *self.find.borrow_mut() = Find::default();
     }
 
@@ -277,6 +321,13 @@ impl Pane {
             .set_text(path.as_deref().unwrap_or("Ctrl+O to open a file"));
         let dark = self.win.upgrade().is_some_and(|w| w.dark_pages());
         self.dark_label.set_visible(dark);
+        let tool = match self.marking.tool.get() {
+            Tool::None => "",
+            Tool::Note => "note: click the page",
+            Tool::Draw => "draw",
+        };
+        self.tool_label.set_text(tool);
+        self.tool_label.set_visible(!tool.is_empty());
         self.unsaved_label
             .set_visible(self.doc().is_some_and(|d| d.dirty()));
         let count = self.view.page_count();
@@ -348,6 +399,7 @@ impl Pane {
             _ => {}
         }
         self.view.clear_selection();
+        self.place_bar();
         self.view.area.grab_focus();
         self.view.area.queue_draw();
     }

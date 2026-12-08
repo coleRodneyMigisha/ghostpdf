@@ -352,3 +352,186 @@ int gp_save(gp_doc *d, const char *path, char *err, size_t errlen)
     fz_catch(d->ctx) gp_error(err, errlen, fz_caught_message(d->ctx));
     return ok;
 }
+
+/* ---- marks (annotations) ---- */
+
+/* Kinds, as the Rust side numbers them. */
+enum { GP_HIGHLIGHT, GP_UNDERLINE, GP_STRIKE, GP_NOTE, GP_DRAWING, GP_OTHER };
+
+typedef void (*gp_mark_cb)(void *user, int kind, float x0, float y0, float x1, float y1,
+                           const float *rgb, const char *text, const char *excerpt);
+
+static int gp_kind(enum pdf_annot_type type)
+{
+    switch (type) {
+    case PDF_ANNOT_HIGHLIGHT: return GP_HIGHLIGHT;
+    case PDF_ANNOT_UNDERLINE: return GP_UNDERLINE;
+    case PDF_ANNOT_STRIKE_OUT: return GP_STRIKE;
+    case PDF_ANNOT_TEXT: return GP_NOTE;
+    case PDF_ANNOT_INK: return GP_DRAWING;
+    default: return GP_OTHER;
+    }
+}
+
+/* Cheap test, so that listing a long book does not load every page. */
+int gp_has_marks(gp_doc *d, int number)
+{
+    int has = 0;
+    fz_var(has);
+    fz_try(d->ctx)
+    {
+        pdf_document *pdf = pdf_specifics(d->ctx, d->doc);
+        if (pdf) {
+            pdf_obj *page = pdf_lookup_page_obj(d->ctx, pdf, number);
+            has = pdf_array_len(d->ctx, pdf_dict_get(d->ctx, page, PDF_NAME(Annots))) > 0;
+        }
+    }
+    fz_catch(d->ctx) has = 0;
+    return has;
+}
+
+/* Each mark of a page: `mark` once, then `box` for each of its text boxes. */
+void gp_marks(gp_doc *d, int number, gp_mark_cb mark, gp_rect_cb box, void *user)
+{
+    pdf_page *page = NULL;
+    fz_stext_page *stext = NULL;
+    char *excerpt = NULL;
+    fz_var(page);
+    fz_var(stext);
+    fz_var(excerpt);
+    fz_try(d->ctx)
+    {
+        pdf_document *pdf = gp_pdf(d);
+        page = pdf_load_page(d->ctx, pdf, number);
+        fz_rect o = fz_bound_page(d->ctx, &page->super);
+        for (pdf_annot *a = pdf_first_annot(d->ctx, page); a; a = pdf_next_annot(d->ctx, a)) {
+            int kind = gp_kind(pdf_annot_type(d->ctx, a));
+            fz_rect r = pdf_bound_annot(d->ctx, a);
+            float color[4] = { 0, 0, 0, 0 }, rgb[3] = { 0.5f, 0.5f, 0.5f };
+            int n = 0;
+            pdf_annot_color(d->ctx, a, &n, color);
+            for (int i = 0; i < 3; i++)
+                if (n == 3 || n == 1)
+                    rgb[i] = color[n == 3 ? i : 0];
+            int quads = kind <= GP_STRIKE ? pdf_annot_quad_point_count(d->ctx, a) : 0;
+            if (quads > 0) {
+                if (!stext)
+                    stext = fz_new_stext_page_from_page(d->ctx, &page->super, NULL);
+                fz_rect first = fz_rect_from_quad(pdf_annot_quad_point(d->ctx, a, 0));
+                fz_rect last = fz_rect_from_quad(pdf_annot_quad_point(d->ctx, a, quads - 1));
+                excerpt = fz_copy_selection(
+                    d->ctx, stext, fz_make_point(first.x0, (first.y0 + first.y1) / 2),
+                    fz_make_point(last.x1, (last.y0 + last.y1) / 2), 0);
+            }
+            mark(user, kind, r.x0 - o.x0, r.y0 - o.y0, r.x1 - o.x0, r.y1 - o.y0, rgb,
+                 pdf_annot_contents(d->ctx, a), excerpt ? excerpt : "");
+            for (int i = 0; i < quads; i++) {
+                fz_quad q = pdf_annot_quad_point(d->ctx, a, i);
+                gp_quads(&q, 1, o, box, user);
+            }
+            fz_free(d->ctx, excerpt);
+            excerpt = NULL;
+        }
+    }
+    fz_always(d->ctx)
+    {
+        fz_free(d->ctx, excerpt);
+        fz_drop_stext_page(d->ctx, stext);
+        fz_drop_page(d->ctx, (fz_page *)page);
+    }
+    fz_catch(d->ctx) {}
+}
+
+/* `data` holds `n` boxes (x0 y0 x1 y1) for text marks, one point for a note, or
+ * `n` points (x y) of a stroke. */
+int gp_add_mark(gp_doc *d, int number, int kind, const float *rgb, const float *data, int n,
+                const char *text, char *err, size_t errlen)
+{
+    pdf_page *page = NULL;
+    pdf_annot *a = NULL;
+    fz_quad *quads = NULL;
+    fz_point *points = NULL;
+    int ok = 0;
+    fz_var(page);
+    fz_var(a);
+    fz_var(quads);
+    fz_var(points);
+    fz_var(ok);
+    fz_try(d->ctx)
+    {
+        static const enum pdf_annot_type types[] = { PDF_ANNOT_HIGHLIGHT, PDF_ANNOT_UNDERLINE,
+                                                     PDF_ANNOT_STRIKE_OUT, PDF_ANNOT_TEXT,
+                                                     PDF_ANNOT_INK };
+        if (kind < GP_HIGHLIGHT || kind > GP_DRAWING || n < 1)
+            fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "not a mark");
+        pdf_document *pdf = gp_pdf(d);
+        page = pdf_load_page(d->ctx, pdf, number);
+        fz_rect o = fz_bound_page(d->ctx, &page->super);
+        a = pdf_create_annot(d->ctx, page, types[kind]);
+        if (kind <= GP_STRIKE) {
+            quads = fz_malloc_array(d->ctx, n, fz_quad);
+            for (int i = 0; i < n; i++) {
+                const float *b = data + 4 * i;
+                quads[i] = fz_quad_from_rect(
+                    fz_make_rect(b[0] + o.x0, b[1] + o.y0, b[2] + o.x0, b[3] + o.y0));
+            }
+            pdf_set_annot_quad_points(d->ctx, a, n, quads);
+        } else if (kind == GP_NOTE) {
+            float x = data[0] + o.x0, y = data[1] + o.y0;
+            pdf_set_annot_rect(d->ctx, a, fz_make_rect(x, y, x + 20, y + 20));
+        } else {
+            points = fz_malloc_array(d->ctx, n, fz_point);
+            for (int i = 0; i < n; i++)
+                points[i] = fz_make_point(data[2 * i] + o.x0, data[2 * i + 1] + o.y0);
+            pdf_set_annot_ink_list(d->ctx, a, 1, &n, points);
+            pdf_set_annot_border_width(d->ctx, a, 2);
+        }
+        pdf_set_annot_color(d->ctx, a, 3, rgb);
+        if (text[0])
+            pdf_set_annot_contents(d->ctx, a, text);
+        pdf_update_annot(d->ctx, a);
+        ok = 1;
+    }
+    fz_always(d->ctx)
+    {
+        fz_free(d->ctx, quads);
+        fz_free(d->ctx, points);
+        pdf_drop_annot(d->ctx, a);
+        fz_drop_page(d->ctx, (fz_page *)page);
+    }
+    fz_catch(d->ctx) gp_error(err, errlen, fz_caught_message(d->ctx));
+    return ok;
+}
+
+/* `what`: 0 remove, 1 recolour, 2 replace the text. */
+int gp_change_mark(gp_doc *d, int number, int index, int what, const float *rgb, const char *text,
+                   char *err, size_t errlen)
+{
+    pdf_page *page = NULL;
+    int ok = 0;
+    fz_var(page);
+    fz_var(ok);
+    fz_try(d->ctx)
+    {
+        pdf_document *pdf = gp_pdf(d);
+        page = pdf_load_page(d->ctx, pdf, number);
+        pdf_annot *a = pdf_first_annot(d->ctx, page);
+        for (int i = 0; a && i < index; i++)
+            a = pdf_next_annot(d->ctx, a);
+        if (!a)
+            fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "no such mark");
+        if (what == 0) {
+            pdf_delete_annot(d->ctx, page, a);
+        } else {
+            if (what == 1)
+                pdf_set_annot_color(d->ctx, a, 3, rgb);
+            else
+                pdf_set_annot_contents(d->ctx, a, text);
+            pdf_update_annot(d->ctx, a);
+        }
+        ok = 1;
+    }
+    fz_always(d->ctx) fz_drop_page(d->ctx, (fz_page *)page);
+    fz_catch(d->ctx) gp_error(err, errlen, fz_caught_message(d->ctx));
+    return ok;
+}

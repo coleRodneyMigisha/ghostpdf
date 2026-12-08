@@ -1,4 +1,5 @@
-//! The side panel: page thumbnails, or the outline. It follows the focused pane.
+//! The side panel: page thumbnails, the outline or the marks. It follows the
+//! focused pane.
 
 use super::pane::Pane;
 use super::window::Win;
@@ -15,11 +16,13 @@ const THUMB: f64 = 120.0;
 /// Space under a thumbnail for its number and the gap to the next.
 const UNDER: f64 = 26.0;
 const TOP: f64 = 8.0;
+const TABS: [&str; 3] = ["pages", "outline", "marks"];
 
 pub struct Panel {
     pub root: gtk4::Box,
     stack: gtk4::Stack,
-    tabs: [gtk4::ToggleButton; 2],
+    tabs: [gtk4::ToggleButton; 3],
+    marks: gtk4::ListBox,
     area: gtk4::DrawingArea,
     adj: gtk4::Adjustment,
     list: gtk4::ListBox,
@@ -44,7 +47,7 @@ impl Panel {
         root.add_css_class("panel");
         let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         bar.set_homogeneous(true);
-        let tabs = ["pages", "outline"].map(|name| {
+        let tabs = TABS.map(|name| {
             let b = gtk4::ToggleButton::with_label(name);
             b.add_css_class("tab");
             b.set_focus_on_click(false);
@@ -52,6 +55,7 @@ impl Panel {
             b
         });
         tabs[1].set_group(Some(&tabs[0]));
+        tabs[2].set_group(Some(&tabs[0]));
         tabs[0].set_active(true);
 
         let area = gtk4::DrawingArea::new();
@@ -72,10 +76,16 @@ impl Panel {
         list_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
         list_scroll.set_child(Some(&list));
 
+        let marks = gtk4::ListBox::new();
+        let marks_scroll = gtk4::ScrolledWindow::new();
+        marks_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        marks_scroll.set_child(Some(&marks));
+
         let stack = gtk4::Stack::new();
         stack.set_vexpand(true);
         stack.add_named(&thumbs, Some("pages"));
         stack.add_named(&list_scroll, Some("outline"));
+        stack.add_named(&marks_scroll, Some("marks"));
         root.append(&bar);
         root.append(&stack);
 
@@ -83,6 +93,7 @@ impl Panel {
             root,
             stack,
             tabs,
+            marks,
             area,
             adj,
             list,
@@ -106,8 +117,9 @@ impl Panel {
             let weak = Rc::downgrade(self);
             tab.connect_toggled(move |t| {
                 if let (true, Some(panel)) = (t.is_active(), weak.upgrade()) {
-                    panel.stack.set_visible_child_name(["pages", "outline"][i]);
+                    panel.stack.set_visible_child_name(TABS[i]);
                     panel.want();
+                    panel.show_marks();
                 }
             });
         }
@@ -181,6 +193,23 @@ impl Panel {
             panel.area.queue_draw();
         });
         self.area.add_controller(drag);
+        let weak = Rc::downgrade(self);
+        self.marks.connect_row_activated(move |_, row| {
+            let Some(panel) = weak.upgrade() else { return };
+            let Some(pane) = panel.pane.borrow().upgrade() else {
+                return;
+            };
+            let found = pane.doc().and_then(|d| {
+                let all = d.all_marks.borrow();
+                all.as_ref()?.get(row.index() as usize).cloned()
+            });
+            if let Some((page, mark)) = found {
+                pane.view.remember_place();
+                pane.view.reveal(page, mark.bounds);
+                pane.marking.chosen.set(Some((page, mark.index)));
+                pane.view.area.queue_draw();
+            }
+        });
         let weak = Rc::downgrade(self);
         self.list.connect_row_activated(move |_, row| {
             let Some(panel) = weak.upgrade() else { return };
@@ -294,19 +323,86 @@ impl Panel {
         }
     }
 
+    /// Pages, outline, marks, and round again.
     pub fn toggle_tab(&self) {
-        let other = usize::from(self.tabs[0].is_active());
-        self.tabs[other].set_active(true);
-        if other == 1 {
-            if let Some(row) = self
-                .list
-                .selected_row()
-                .or_else(|| self.list.row_at_index(0))
-            {
+        let now = self.tabs.iter().position(|t| t.is_active()).unwrap_or(0);
+        let next = (now + 1) % self.tabs.len();
+        self.tabs[next].set_active(true);
+        let list = match next {
+            1 => &self.list,
+            2 => &self.marks,
+            _ => {
+                self.area.grab_focus();
+                return;
+            }
+        };
+        match list.selected_row().or_else(|| list.row_at_index(0)) {
+            Some(row) => {
                 row.grab_focus();
             }
-        } else {
-            self.area.grab_focus();
+            // An empty list keeps the keyboard in the panel for the next Tab.
+            None => {
+                self.tabs[next].grab_focus();
+            }
+        }
+    }
+
+    /// List the marks of the document, asking for them first if need be.
+    pub fn show_marks(&self) {
+        if !self.tabs[2].is_active() || !self.root.is_visible() {
+            return;
+        }
+        let Some(doc) = self.pane.borrow().upgrade().and_then(|p| p.doc()) else {
+            self.marks.remove_all();
+            return;
+        };
+        let Some(all) = doc.all_marks.borrow().clone() else {
+            doc.want_all_marks();
+            return;
+        };
+        self.marks.remove_all();
+        for (page, mark) in all.iter() {
+            let row = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            row.set_margin_start(10);
+            row.set_margin_end(10);
+            let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            let swatch = gtk4::Label::new(None);
+            let [r, g, b] = mark.colour;
+            swatch.set_markup(&format!(
+                "<span foreground=\"#{r:02x}{g:02x}{b:02x}\">■</span>"
+            ));
+            let kind = gtk4::Label::new(Some(mark.kind.name()));
+            kind.set_xalign(0.0);
+            kind.set_hexpand(true);
+            let number = gtk4::Label::new(Some(&(page + 1).to_string()));
+            number.add_css_class("number");
+            head.append(&swatch);
+            head.append(&kind);
+            head.append(&number);
+            row.append(&head);
+            let words = if mark.text.is_empty() {
+                &mark.excerpt
+            } else {
+                &mark.text
+            };
+            if !words.is_empty() {
+                let words: String = words.chars().take(200).collect();
+                let excerpt = gtk4::Label::new(Some(&words.replace('\n', " ")));
+                excerpt.add_css_class("number");
+                excerpt.set_xalign(0.0);
+                excerpt.set_wrap(true);
+                excerpt.set_wrap_mode(pango::WrapMode::WordChar);
+                excerpt.set_lines(2);
+                excerpt.set_ellipsize(pango::EllipsizeMode::End);
+                excerpt.set_max_width_chars(20);
+                row.append(&excerpt);
+            }
+            self.marks.append(&row);
+        }
+        if all.is_empty() {
+            let none = gtk4::Label::new(Some("nothing marked yet"));
+            none.add_css_class("number");
+            self.marks.append(&none);
         }
     }
 
@@ -335,6 +431,7 @@ impl Panel {
             *self.sizes.borrow_mut() = sizes;
         }
         self.configure();
+        self.show_marks();
         self.page_changed(pane.view.current_page());
     }
 
@@ -421,6 +518,7 @@ impl Panel {
     fn job(&self, pane: &Pane, page: usize) -> Job {
         let dark = pane.win.upgrade().and_then(|w| w.dark_colours());
         Job {
+            rev: pane.doc().map_or(0, |d| d.rev.get()),
             page,
             width: (THUMB * self.scale_factor()) as u32,
             dark,
@@ -484,7 +582,11 @@ impl Panel {
             set(job.dark.map_or([255, 255, 255], |d| d.0));
             cr.rectangle(x, y, THUMB, h);
             let _ = cr.fill();
-            if let Some(surface) = doc.thumbs.borrow().find(|k| *k == job) {
+            let thumbs = doc.thumbs.borrow();
+            let picture = thumbs
+                .find(|k| *k == job)
+                .or_else(|| thumbs.find(|k| k.page == page && k.dark == job.dark));
+            if let Some(surface) = picture {
                 let _ = cr.save();
                 cr.translate(x, y);
                 let by = THUMB / f64::from(surface.width());
@@ -494,6 +596,7 @@ impl Panel {
                 }
                 let _ = cr.restore();
             }
+            drop(thumbs);
             if self.chosen.borrow().contains(&page) {
                 set(theme.accent);
                 cr.set_line_width(3.0);

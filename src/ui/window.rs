@@ -1,11 +1,13 @@
 //! Windows, split panes, keys, and the one running application.
 
 use super::doc::Doc;
+use super::marking::Tool;
 use super::pane::Pane;
 use super::panel::Panel;
 use ghostpdf::config::Config;
 use ghostpdf::edit::Plan;
 use ghostpdf::engine::Document;
+use ghostpdf::marks::{Change, Kind};
 use ghostpdf::state::{self, State};
 use ghostpdf::theme::{Rgb, Theme};
 use gtk4::prelude::*;
@@ -235,6 +237,10 @@ impl Win {
             let Some(win) = win.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            let panes = win.panes.borrow().clone();
+            for pane in &panes {
+                pane.keep_note();
+            }
             let unsaved = win.unsaved();
             if !win.closing_anyway.get() && !unsaved.is_empty() {
                 let again = Rc::downgrade(&win);
@@ -363,21 +369,6 @@ impl Win {
         }
     }
 
-    /// The document and its page list, if its pages can be edited.
-    fn editable(&self, pane: &Rc<Pane>) -> Option<(Rc<Doc>, Plan)> {
-        let doc = pane.doc()?;
-        let pdf = doc
-            .path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-        if !pdf {
-            pane.message("page editing works on PDF files only");
-            return None;
-        }
-        let plan = doc.plan()?;
-        Some((doc, plan))
-    }
-
     fn change(&self, pane: &Rc<Pane>, doc: &Doc, plan: Plan, chosen: &[usize]) {
         self.panel.set_chosen(chosen);
         doc.apply(plan);
@@ -385,7 +376,7 @@ impl Win {
     }
 
     fn remove_pages(&self, pane: &Rc<Pane>) {
-        let Some((doc, plan)) = self.editable(pane) else {
+        let Some((doc, plan)) = pane.editable() else {
             return;
         };
         let targets = self.targets(pane);
@@ -402,7 +393,7 @@ impl Win {
     }
 
     fn rotate_pages(&self, pane: &Rc<Pane>) {
-        if let Some((doc, plan)) = self.editable(pane) {
+        if let Some((doc, plan)) = pane.editable() {
             let targets = self.targets(pane);
             let keep = self.selection(pane);
             self.change(pane, &doc, plan.rotate(&targets), &keep);
@@ -410,7 +401,7 @@ impl Win {
     }
 
     pub fn move_pages(&self, pane: &Rc<Pane>, pages: &[usize], before: usize) {
-        if let Some((doc, plan)) = self.editable(pane) {
+        if let Some((doc, plan)) = pane.editable() {
             let (moved, landed) = plan.move_to(pages, before);
             if moved != plan {
                 self.change(pane, &doc, moved, &landed);
@@ -420,7 +411,7 @@ impl Win {
 
     /// Choose PDFs and insert them after the chosen pages.
     fn merge(self: &Rc<Self>, pane: &Rc<Pane>) {
-        if self.editable(pane).is_none() {
+        if pane.editable().is_none() {
             return;
         }
         let after = self.targets(pane).last().map_or(0, |p| p + 1);
@@ -438,7 +429,7 @@ impl Win {
     }
 
     fn merge_files(&self, pane: &Rc<Pane>, after: usize, paths: Vec<PathBuf>) {
-        let Some((doc, mut plan)) = self.editable(pane) else {
+        let Some((doc, mut plan)) = pane.editable() else {
             return;
         };
         let mut at = after.min(plan.pages.len());
@@ -470,6 +461,8 @@ impl Win {
     }
 
     fn save(&self, pane: &Rc<Pane>) {
+        // A note still being typed is part of what is saved.
+        pane.keep_note();
         if let Some(doc) = pane.doc() {
             if doc.dirty() {
                 doc.save(|| ());
@@ -481,7 +474,7 @@ impl Win {
 
     /// The chosen pages, or the whole edited file, into a new file.
     fn save_as(self: &Rc<Self>, pane: &Rc<Pane>) {
-        let Some((doc, plan)) = self.editable(pane) else {
+        let Some((doc, plan)) = pane.editable() else {
             return;
         };
         let chosen = self.selection(pane);
@@ -529,6 +522,18 @@ impl Win {
         self.app
             .upgrade()
             .map_or_else(Theme::synthwave, |a| a.theme)
+    }
+
+    pub fn mark_colour(&self) -> usize {
+        self.app
+            .upgrade()
+            .map_or(0, |a| a.state.borrow().mark_colour)
+    }
+
+    pub fn set_mark_colour(&self, colour: usize) {
+        if let Some(app) = self.app.upgrade() {
+            app.change_state(|s| s.mark_colour = colour);
+        }
     }
 
     pub fn dark_pages(&self) -> bool {
@@ -806,8 +811,8 @@ impl Win {
         };
         let view = &pane.view;
         // Typing in a box: leave everything but the window-wide shortcuts to it.
-        let typing =
-            gtk4::prelude::RootExt::focus(&self.window).is_some_and(|f| f.is::<gtk4::Text>());
+        let typing = gtk4::prelude::RootExt::focus(&self.window)
+            .is_some_and(|f| f.is::<gtk4::Text>() || f.is::<gtk4::TextView>());
         if ctrl && alt {
             match key {
                 K::Left => self.move_focus(-1.0, 0.0),
@@ -913,7 +918,23 @@ impl Win {
             K::End => view.to_end(true),
             K::n => pane.step_hit(true),
             K::N => pane.step_hit(false),
+            K::Escape if pane.leave_marking() => {}
             K::Escape => pane.escape(),
+            K::m => pane.mark_selection(Kind::Highlight),
+            K::u => pane.mark_selection(Kind::Underline),
+            K::x => pane.mark_selection(Kind::Strike),
+            K::a => pane.note(),
+            K::d => pane.set_tool(if pane.marking.tool.get() == Tool::Draw {
+                Tool::None
+            } else {
+                Tool::Draw
+            }),
+            K::_1 => pane.set_colour(0),
+            K::_2 => pane.set_colour(1),
+            K::_3 => pane.set_colour(2),
+            K::_4 => pane.set_colour(3),
+            K::Delete | K::KP_Delete => pane.alter_chosen(Change::Remove),
+            K::Return | K::KP_Enter if pane.marking.chosen.get().is_some() => pane.edit_chosen(),
             K::Tab if self.panel.root.is_visible() => self.panel.toggle_tab(),
             _ => return false,
         }

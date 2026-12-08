@@ -3,8 +3,9 @@
 
 use super::pane::Pane;
 use ghostpdf::cache::Cache;
-use ghostpdf::edit::{self, History, Plan, Stamp};
+use ghostpdf::edit::{self, History, Item, Plan, Stamp};
 use ghostpdf::engine::{Heading, Link};
+use ghostpdf::marks::Seen;
 use ghostpdf::worker::{self, Handle, Job, Reply, Request};
 use gtk4::prelude::*;
 use gtk4::{cairo, gio, glib};
@@ -13,6 +14,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
+
+/// Marks with the page each is on.
+pub type PageMarks = Rc<Vec<(usize, Seen)>>;
 
 const THUMB_BYTES: usize = 12 << 20;
 
@@ -37,6 +41,16 @@ pub struct Doc {
     pub thumbs: RefCell<Cache<Job, cairo::ImageSurface>>,
     pub links: RefCell<HashMap<usize, Vec<Link>>>,
     links_asked: RefCell<HashSet<usize>>,
+    marks: RefCell<HashMap<usize, Rc<Vec<Seen>>>>,
+    marks_asked: RefCell<HashSet<usize>>,
+    /// Every mark in the file, once the panel has asked.
+    pub all_marks: RefCell<Option<PageMarks>>,
+    all_asked: Cell<bool>,
+    /// Rises when marks change, so pages are drawn again.
+    pub rev: Cell<u32>,
+    /// The pages on show, to tell a change of marks from a change of pages.
+    shown: RefCell<Vec<Item>>,
+    keep_pictures: Cell<bool>,
     failed: RefCell<HashSet<Job>>,
     sent: RefCell<Vec<Job>>,
     panes: RefCell<Vec<Weak<Pane>>>,
@@ -62,6 +76,13 @@ impl Doc {
             thumbs: RefCell::new(Cache::new(THUMB_BYTES)),
             links: RefCell::default(),
             links_asked: RefCell::default(),
+            marks: RefCell::default(),
+            marks_asked: RefCell::default(),
+            all_marks: RefCell::default(),
+            all_asked: Cell::new(false),
+            rev: Cell::new(0),
+            shown: RefCell::default(),
+            keep_pictures: Cell::new(false),
             failed: RefCell::default(),
             sent: RefCell::default(),
             panes: RefCell::default(),
@@ -80,6 +101,8 @@ impl Doc {
     /// Start (or restart) the render thread and forget what came from the old one.
     fn start(self: &Rc<Self>) {
         self.history.borrow_mut().clear();
+        self.shown.borrow_mut().clear();
+        self.keep_pictures.set(false);
         self.stamp.set(edit::stamp(&self.path));
         self.forget_renders();
         let (handle, replies) = worker::spawn(self.path.clone());
@@ -97,6 +120,15 @@ impl Doc {
     fn forget_renders(&self) {
         self.pages.borrow_mut().clear();
         self.thumbs.borrow_mut().clear();
+        self.forget_details();
+    }
+
+    /// What was learned about the pages, but not their pictures.
+    fn forget_details(&self) {
+        self.marks.borrow_mut().clear();
+        self.marks_asked.borrow_mut().clear();
+        self.all_marks.borrow_mut().take();
+        self.all_asked.set(false);
         self.links.borrow_mut().clear();
         self.links_asked.borrow_mut().clear();
         self.failed.borrow_mut().clear();
@@ -118,9 +150,13 @@ impl Doc {
 
     fn show(&self, plan: Option<Plan>) {
         if let Some(plan) = plan {
+            let moved = *self.shown.borrow() != plan.pages;
             for pane in self.live_panes() {
-                pane.before_reload();
+                pane.before_reload(moved);
             }
+            // With the same pages, the old pictures serve until the new arrive.
+            self.keep_pictures.set(!moved);
+            *self.shown.borrow_mut() = plan.pages.clone();
             self.send(Request::Edit(plan));
         }
     }
@@ -178,7 +214,7 @@ impl Doc {
 
     fn reload(self: &Rc<Self>) {
         for pane in self.live_panes() {
-            pane.before_reload();
+            pane.before_reload(true);
         }
         self.start();
     }
@@ -250,6 +286,26 @@ impl Doc {
         }
     }
 
+    pub fn marks_on(&self, page: usize) -> Option<Rc<Vec<Seen>>> {
+        self.marks.borrow().get(&page).cloned()
+    }
+
+    pub fn mark(&self, page: usize, index: usize) -> Option<Seen> {
+        self.marks_on(page)?.get(index).cloned()
+    }
+
+    pub fn want_marks(&self, page: usize) {
+        if self.marks_asked.borrow_mut().insert(page) {
+            self.send(Request::Marks(page));
+        }
+    }
+
+    pub fn want_all_marks(&self) {
+        if matches!(*self.status.borrow(), Status::Ready) && !self.all_asked.replace(true) {
+            self.send(Request::AllMarks);
+        }
+    }
+
     pub fn want_links(&self, page: usize) {
         if self.links_asked.borrow_mut().insert(page) {
             self.send(Request::Links(page));
@@ -309,8 +365,14 @@ impl Doc {
             Reply::Opened { sizes, outline } => {
                 if self.history.borrow().current().is_none() {
                     self.history.borrow_mut().reset(sizes.len());
+                    *self.shown.borrow_mut() = Plan::unchanged(sizes.len()).pages;
                 }
-                self.forget_renders();
+                if self.keep_pictures.take() {
+                    self.rev.set(self.rev.get().wrapping_add(1));
+                    self.forget_details();
+                } else {
+                    self.forget_renders();
+                }
                 *self.sizes.borrow_mut() = Rc::new(sizes);
                 *self.outline.borrow_mut() = Rc::new(outline);
                 self.set_status(Status::Ready);
@@ -371,6 +433,18 @@ impl Doc {
             Reply::Links { page, links } => {
                 self.links.borrow_mut().insert(page, links);
             }
+            Reply::Marks { page, marks } => {
+                self.marks.borrow_mut().insert(page, Rc::new(marks));
+                for pane in &panes {
+                    pane.view.area.queue_draw();
+                }
+            }
+            Reply::AllMarks(marks) => {
+                *self.all_marks.borrow_mut() = Some(Rc::new(marks));
+                for pane in &panes {
+                    pane.marks_listed();
+                }
+            }
             Reply::EditFailed(why) => {
                 self.history.borrow_mut().undo();
                 for pane in &panes {
@@ -389,6 +463,8 @@ impl Doc {
                     self.saving.set(false);
                 }
                 if own && result.is_ok() {
+                    // The saved file's pages are now simply its own.
+                    *self.shown.borrow_mut() = Plan::unchanged(pages).pages;
                     self.history.borrow_mut().reset(pages);
                     self.stamp.set(edit::stamp(&self.path));
                 }

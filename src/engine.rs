@@ -1,6 +1,7 @@
 //! Safe wrapper around the C shim. A `Document` stays on the thread that opened
 //! it (MuPDF contexts are not shareable), which the raw pointer enforces.
 
+use crate::marks::{Change, Kind, Mark, Seen, Shape};
 use std::ffi::{CStr, CString, c_char, c_float, c_int, c_uchar, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -51,6 +52,29 @@ unsafe extern "C" {
         errlen: usize,
     ) -> c_int;
     fn gp_save(d: *mut RawDoc, path: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
+    fn gp_has_marks(d: *mut RawDoc, number: c_int) -> c_int;
+    fn gp_marks(d: *mut RawDoc, number: c_int, mark: MarkCb, rect: RectCb, user: *mut c_void);
+    fn gp_add_mark(
+        d: *mut RawDoc,
+        number: c_int,
+        kind: c_int,
+        rgb: *const c_float,
+        data: *const c_float,
+        n: c_int,
+        text: *const c_char,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn gp_change_mark(
+        d: *mut RawDoc,
+        number: c_int,
+        index: c_int,
+        what: c_int,
+        rgb: *const c_float,
+        text: *const c_char,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
     fn gp_outline(d: *mut RawDoc, cb: OutlineCb, user: *mut c_void);
     fn gp_links(d: *mut RawDoc, number: c_int, cb: LinkCb, user: *mut c_void);
     fn gp_search(
@@ -75,6 +99,17 @@ unsafe extern "C" {
 
 type RectCb = unsafe extern "C" fn(*mut c_void, c_float, c_float, c_float, c_float);
 type TextCb = unsafe extern "C" fn(*mut c_void, *const c_char);
+type MarkCb = unsafe extern "C" fn(
+    *mut c_void,
+    c_int,
+    c_float,
+    c_float,
+    c_float,
+    c_float,
+    *const c_float,
+    *const c_char,
+    *const c_char,
+);
 type OutlineCb = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, c_int);
 type LinkCb =
     unsafe extern "C" fn(*mut c_void, c_float, c_float, c_float, c_float, c_int, *const c_char);
@@ -183,6 +218,69 @@ unsafe extern "C" fn push_rect(
 unsafe extern "C" fn set_text(user: *mut c_void, text: *const c_char) {
     // SAFETY: see above.
     unsafe { (&mut *user.cast::<Selection>()).text = owned(text) };
+}
+
+/// The order is the shim's numbering of kinds.
+const KINDS: [Kind; 6] = [
+    Kind::Highlight,
+    Kind::Underline,
+    Kind::Strike,
+    Kind::Note,
+    Kind::Drawing,
+    Kind::Other,
+];
+
+unsafe extern "C" fn push_mark(
+    user: *mut c_void,
+    kind: c_int,
+    x0: c_float,
+    y0: c_float,
+    x1: c_float,
+    y1: c_float,
+    rgb: *const c_float,
+    text: *const c_char,
+    excerpt: *const c_char,
+) {
+    // SAFETY: see above; `rgb` holds three values.
+    let (out, rgb, text, excerpt) = unsafe {
+        (
+            &mut *user.cast::<Vec<Seen>>(),
+            std::slice::from_raw_parts(rgb, 3),
+            owned(text),
+            owned(excerpt),
+        )
+    };
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    out.push(Seen {
+        index: out.len(),
+        kind: usize::try_from(kind)
+            .ok()
+            .and_then(|k| KINDS.get(k))
+            .copied()
+            .unwrap_or(Kind::Other),
+        bounds: Rect { x0, y0, x1, y1 },
+        boxes: Vec::new(),
+        colour: [byte(rgb[0]), byte(rgb[1]), byte(rgb[2])],
+        text,
+        excerpt,
+    });
+}
+
+unsafe extern "C" fn push_mark_box(
+    user: *mut c_void,
+    x0: c_float,
+    y0: c_float,
+    x1: c_float,
+    y1: c_float,
+) {
+    // SAFETY: see above.
+    if let Some(mark) = unsafe { &mut *user.cast::<Vec<Seen>>() }.last_mut() {
+        mark.boxes.push(Rect { x0, y0, x1, y1 });
+    }
+}
+
+fn floats(colour: [u8; 3]) -> [f32; 3] {
+    colour.map(|v| f32::from(v) / 255.0)
 }
 
 struct ErrBuf([u8; 256]);
@@ -367,6 +465,100 @@ impl Document {
             };
         }
         out
+    }
+}
+
+/// Marks are PDF annotations. Reading them works on the copy in memory too.
+impl Document {
+    /// A quick check, without loading the page.
+    pub fn has_marks(&self, page: usize) -> bool {
+        // SAFETY: `raw` is open until drop.
+        c_int::try_from(page).is_ok_and(|n| unsafe { gp_has_marks(self.raw.as_ptr(), n) != 0 })
+    }
+
+    pub fn marks(&self, page: usize) -> Vec<Seen> {
+        let mut out: Vec<Seen> = Vec::new();
+        if let Ok(number) = c_int::try_from(page) {
+            // SAFETY: `out` outlives the call and matches both callbacks' type.
+            unsafe {
+                gp_marks(
+                    self.raw.as_ptr(),
+                    number,
+                    push_mark,
+                    push_mark_box,
+                    (&raw mut out).cast(),
+                )
+            };
+        }
+        out
+    }
+
+    pub fn add_mark(&self, page: usize, mark: &Mark) -> Result<(), String> {
+        let number = c_int::try_from(page).map_err(|_| "no such page".to_string())?;
+        let (data, n): (Vec<f32>, usize) = match &mark.shape {
+            Shape::Text(_, boxes) => (
+                boxes
+                    .iter()
+                    .flat_map(|r| [r.x0, r.y0, r.x1, r.y1])
+                    .collect(),
+                boxes.len(),
+            ),
+            Shape::Note(x, y) => (vec![*x, *y], 1),
+            Shape::Stroke(points) => (
+                points.iter().flat_map(|&(x, y)| [x, y]).collect(),
+                points.len(),
+            ),
+        };
+        let kind = KINDS
+            .iter()
+            .position(|&k| k == mark.shape.kind())
+            .unwrap_or(5);
+        let n = c_int::try_from(n).map_err(|_| "mark too large".to_string())?;
+        let text = CString::new(mark.text.replace('\0', "")).map_err(|e| e.to_string())?;
+        let rgb = floats(mark.colour);
+        let mut err = ErrBuf::new();
+        // SAFETY: `data` holds the numbers the shim reads for this kind and `n`.
+        let ok = unsafe {
+            gp_add_mark(
+                self.raw.as_ptr(),
+                number,
+                kind as c_int,
+                rgb.as_ptr(),
+                data.as_ptr(),
+                n,
+                text.as_ptr(),
+                err.ptr(),
+                err.len(),
+            )
+        };
+        if ok != 0 { Ok(()) } else { Err(err.message()) }
+    }
+
+    pub fn change_mark(&self, page: usize, index: usize, change: &Change) -> Result<(), String> {
+        let number = c_int::try_from(page).map_err(|_| "no such page".to_string())?;
+        let index = c_int::try_from(index).map_err(|_| "no such mark".to_string())?;
+        let (what, colour, text) = match change {
+            Change::Remove => (0, [0; 3], ""),
+            Change::Colour(c) => (1, *c, ""),
+            Change::Text(t) => (2, [0; 3], t.as_str()),
+        };
+        let text = CString::new(text.replace('\0', "")).map_err(|e| e.to_string())?;
+        let rgb = floats(colour);
+        let mut err = ErrBuf::new();
+        // SAFETY: valid pointers for the call.
+        let ok = unsafe {
+            gp_change_mark(
+                self.raw.as_ptr(),
+                number,
+                index,
+                what,
+                rgb.as_ptr(),
+                text.as_ptr(),
+                err.ptr(),
+                err.len(),
+            )
+        };
+        if ok != 0 { Ok(()) } else { Err(err.message()) }
     }
 }
 

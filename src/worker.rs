@@ -4,12 +4,15 @@
 use crate::dark;
 use crate::edit::{self, Plan, Stamp};
 use crate::engine::{Bitmap, Document, Heading, Link, Rect, Selection};
+use crate::marks::Seen;
 use crate::theme::Rgb;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Job {
+    /// Rises when marks change, so old pictures of a page are replaced.
+    pub rev: u32,
     pub page: usize,
     /// Width of the bitmap in device pixels.
     pub width: u32,
@@ -41,6 +44,9 @@ pub enum Request {
         b: (f32, f32),
     },
     Links(usize),
+    Marks(usize),
+    /// Every mark in the document.
+    AllMarks,
     /// Show the file with this plan applied. Answered with `Opened`.
     Edit(Plan),
     /// Write the file with `plan` applied to `to`. With `expect`, only if the
@@ -80,6 +86,11 @@ pub enum Reply {
         page: usize,
         links: Vec<Link>,
     },
+    Marks {
+        page: usize,
+        marks: Vec<Seen>,
+    },
+    AllMarks(Vec<(usize, Seen)>),
     /// An edit could not be applied; the view is unchanged.
     EditFailed(String),
     Saved {
@@ -204,6 +215,16 @@ fn run(path: PathBuf, requests: &mpsc::Receiver<Request>, replies: &async_channe
                     page,
                     selection: doc.select(page, a, b),
                 }),
+                Request::Marks(page) => send(Reply::Marks {
+                    page,
+                    marks: doc.marks(page),
+                }),
+                Request::AllMarks => {
+                    let all = (0..count)
+                        .filter(|&p| doc.has_marks(p))
+                        .flat_map(|p| doc.marks(p).into_iter().map(move |m| (p, m)));
+                    send(Reply::AllMarks(all.take(5000).collect()))
+                }
                 Request::Edit(plan) => match edit::build(&path, password.as_deref(), &plan) {
                     Ok(edited) => {
                         doc = edited;
@@ -301,6 +322,7 @@ mod tests {
         let (handle, rx) = spawn(file.0.clone());
         assert!(matches!(next(&rx), Reply::Opened { sizes, .. } if sizes.len() == 2));
         let job = Job {
+            rev: 0,
             page: 0,
             width: 400,
             dark: Some(([0, 0, 0], [255, 255, 255])),

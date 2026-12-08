@@ -1,8 +1,10 @@
 //! The pages themselves: one column, drawn only where it is visible.
 
+use super::marking::Tool;
 use super::pane::Pane;
 use ghostpdf::engine::{Rect, Selection, Target};
 use ghostpdf::layout::{Layout, MAX_ZOOM, MIN_ZOOM};
+use ghostpdf::marks::COLOURS;
 use ghostpdf::theme::Rgb;
 use ghostpdf::worker::{Job, Request};
 use gtk4::prelude::*;
@@ -31,6 +33,8 @@ struct Selecting {
 pub struct View {
     pub root: gtk4::Box,
     pub area: gtk4::DrawingArea,
+    /// Holds the area, with the mark bar and note editor floating over it.
+    pub overlay: gtk4::Overlay,
     pub vadj: gtk4::Adjustment,
     pub hadj: gtk4::Adjustment,
     sizes: RefCell<Rc<Vec<(f32, f32)>>>,
@@ -52,7 +56,10 @@ impl View {
         let vadj = gtk4::Adjustment::new(0.0, 0.0, 0.0, 40.0, 0.0, 0.0);
         let hadj = gtk4::Adjustment::new(0.0, 0.0, 0.0, 40.0, 0.0, 0.0);
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        row.append(&area);
+        let overlay = gtk4::Overlay::new();
+        overlay.set_child(Some(&area));
+        overlay.set_hexpand(true);
+        row.append(&overlay);
         row.append(&gtk4::Scrollbar::new(
             gtk4::Orientation::Vertical,
             Some(&vadj),
@@ -66,6 +73,7 @@ impl View {
         View {
             root,
             area,
+            overlay,
             vadj,
             hadj,
             sizes: RefCell::default(),
@@ -148,6 +156,13 @@ impl View {
             let Some(pane) = weak.upgrade() else { return };
             pane.view.area.grab_focus();
             pane.view.clear_selection();
+            pane.place_bar();
+            // Clicking away keeps what was typed.
+            pane.keep_note();
+            if pane.marking.tool.get() == Tool::Draw {
+                pane.pen(x, y, true);
+                return;
+            }
             if let Some((page, point)) = pane.view.page_point(x, y) {
                 let mut s = pane.view.selecting.borrow_mut();
                 s.page = page;
@@ -160,7 +175,9 @@ impl View {
             let (Some(pane), Some((x, y))) = (weak.upgrade(), g.start_point()) else {
                 return;
             };
-            if dx.abs() + dy.abs() > 4.0 {
+            if pane.marking.tool.get() == Tool::Draw {
+                pane.pen(x + dx, y + dy, false);
+            } else if dx.abs() + dy.abs() > 4.0 {
                 pane.view.drag_to(&pane, x + dx, y + dy);
             }
         });
@@ -169,8 +186,16 @@ impl View {
             let (Some(pane), Some((x, y))) = (weak.upgrade(), g.start_point()) else {
                 return;
             };
-            if dx.abs() + dy.abs() <= 4.0 {
-                pane.view.click(&pane, x, y);
+            let still = dx.abs() + dy.abs() <= 4.0;
+            match pane.marking.tool.get() {
+                Tool::Draw => pane.pen_up(),
+                Tool::Note if still => {
+                    if let Some((page, (px, py))) = pane.view.page_point(x, y) {
+                        pane.note_at(page, px, py);
+                    }
+                }
+                _ if still => pane.view.click(&pane, x, y),
+                _ => {}
             }
         });
         view.area.add_controller(drag);
@@ -185,7 +210,9 @@ impl View {
                 (None, Some(_)) => "text",
                 _ => "default",
             };
-            pane.view.area.set_cursor_from_name(Some(name));
+            if pane.marking.tool.get() == Tool::None {
+                pane.view.area.set_cursor_from_name(Some(name));
+            }
         });
         view.area.add_controller(motion);
     }
@@ -207,8 +234,11 @@ impl View {
     }
 
     pub fn set_pages(&self, sizes: Rc<Vec<(f32, f32)>>) {
+        let same = **self.sizes.borrow() == *sizes && self.layout.borrow().is_some();
         *self.sizes.borrow_mut() = sizes;
-        *self.layout.borrow_mut() = None;
+        if !same {
+            *self.layout.borrow_mut() = None;
+        }
         // The pane that owns this view lays it out; a resize may not follow.
         self.area.queue_draw();
     }
@@ -276,6 +306,7 @@ impl View {
 
     fn moved(&self, pane: &Pane) {
         self.area.queue_draw();
+        pane.place_bar();
         pane.update_status();
         if let Some(doc) = pane.doc() {
             doc.refresh();
@@ -377,8 +408,25 @@ impl View {
         }
     }
 
+    /// A point of a page, in the area's coordinates.
+    pub fn to_area(&self, page: usize, x: f32, y: f32) -> Option<(f64, f64)> {
+        let layout = self.layout.borrow();
+        let layout = layout.as_ref()?;
+        let scale = layout.scale(page);
+        Some((
+            self.page_left() + f64::from(x) * scale,
+            MARGIN + layout.top(page) + f64::from(y) * scale - self.vadj.value(),
+        ))
+    }
+
+    /// The selected text and its page.
+    pub fn selection(&self) -> Option<(usize, Selection)> {
+        let s = self.selecting.borrow();
+        (!s.result.rects.is_empty()).then(|| (s.page, s.result.clone()))
+    }
+
     /// The page under a point of the area, and the point in page units.
-    fn page_point(&self, x: f64, y: f64) -> Option<(usize, (f32, f32))> {
+    pub fn page_point(&self, x: f64, y: f64) -> Option<(usize, (f32, f32))> {
         let layout = self.layout.borrow();
         let layout = layout.as_ref()?;
         let down = y + self.vadj.value() - MARGIN;
@@ -406,6 +454,9 @@ impl View {
 
     /// A click without a drag: follow a link if there is one.
     fn click(&self, pane: &Rc<Pane>, x: f64, y: f64) {
+        if pane.choose_mark_at(x, y) {
+            return;
+        }
         match self.link_at(pane, x, y) {
             Some(Target::Page(p)) => {
                 self.remember_place();
@@ -468,6 +519,7 @@ impl View {
             });
         }
         drop(s);
+        pane.place_bar();
         self.area.queue_draw();
     }
 
@@ -497,12 +549,17 @@ impl View {
             .map_or(f64::from(self.area.scale_factor()), |s| s.scale())
     }
 
-    fn job(&self, layout: &Layout, page: usize, dark: Option<(Rgb, Rgb)>) -> Option<Job> {
+    fn job(&self, layout: &Layout, page: usize, dark: Option<(Rgb, Rgb)>, rev: u32) -> Option<Job> {
         let (w, h) = *self.sizes.borrow().get(page)?;
         let wanted = f64::from(w) * layout.scale(page) * self.scale_factor();
         let most = (MAX_PIXELS * f64::from(w) / f64::from(h.max(1.0))).sqrt();
         let width = wanted.min(most).round().max(1.0) as u32;
-        Some(Job { page, width, dark })
+        Some(Job {
+            rev,
+            page,
+            width,
+            dark,
+        })
     }
 
     /// Renders needed for the screen, and for one page either side of it.
@@ -512,15 +569,16 @@ impl View {
             return Default::default();
         };
         let dark = pane.win.upgrade().and_then(|w| w.dark_colours());
+        let rev = pane.doc().map_or(0, |d| d.rev.get());
         let seen = layout.visible((self.vadj.value() - MARGIN).max(0.0), self.vadj.page_size());
         let visible = seen
             .clone()
-            .filter_map(|p| self.job(layout, p, dark))
+            .filter_map(|p| self.job(layout, p, dark, rev))
             .collect();
         let ahead = [Some(seen.end), seen.start.checked_sub(1)]
             .into_iter()
             .flatten()
-            .filter_map(|p| self.job(layout, p, dark))
+            .filter_map(|p| self.job(layout, p, dark, rev))
             .collect();
         (visible, ahead)
     }
@@ -551,7 +609,7 @@ impl View {
         let scroll = self.vadj.value();
         let left = self.page_left();
         for page in layout.visible((scroll - MARGIN).max(0.0), height + MARGIN) {
-            let Some(job) = self.job(layout, page, dark) else {
+            let Some(job) = self.job(layout, page, dark, doc.rev.get()) else {
                 continue;
             };
             let wide = f64::from(self.sizes.borrow()[page].0) * layout.scale(page);
@@ -580,6 +638,7 @@ impl View {
             }
             drop(cache);
             doc.want_links(page);
+            doc.want_marks(page);
 
             let unit = layout.scale(page);
             let fill = |r: &Rect, colour: Rgb, alpha: f64| {
@@ -601,6 +660,39 @@ impl View {
                 for r in &selecting.result.rects {
                     fill(r, theme.selection, 0.35);
                 }
+            }
+            drop(selecting);
+            let chosen = pane.marking.chosen.get().filter(|c| c.0 == page);
+            if let Some(mark) = chosen.and_then(|(p, i)| doc.mark(p, i)) {
+                let b = mark.bounds;
+                source(cr, theme.accent, 1.0);
+                cr.set_line_width(1.5);
+                cr.set_dash(&[4.0, 3.0], 0.0);
+                cr.rectangle(
+                    x + f64::from(b.x0) * unit - 4.0,
+                    y + f64::from(b.y0) * unit - 4.0,
+                    f64::from(b.x1 - b.x0) * unit + 8.0,
+                    f64::from(b.y1 - b.y0) * unit + 8.0,
+                );
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+            }
+            if let Some((on, points)) = pane.marking.stroke.borrow().as_ref()
+                && *on == page
+            {
+                source(cr, COLOURS[win.mark_colour()], 1.0);
+                cr.set_line_width(2.0 * unit);
+                cr.set_line_cap(cairo::LineCap::Round);
+                cr.set_line_join(cairo::LineJoin::Round);
+                for (i, &(px, py)) in points.iter().enumerate() {
+                    let (px, py) = (x + f64::from(px) * unit, y + f64::from(py) * unit);
+                    if i == 0 {
+                        cr.move_to(px, py);
+                    } else {
+                        cr.line_to(px, py);
+                    }
+                }
+                let _ = cr.stroke();
             }
         }
     }

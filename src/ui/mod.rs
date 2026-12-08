@@ -1,4 +1,5 @@
 mod doc;
+mod marking;
 mod pane;
 mod panel;
 mod shot;

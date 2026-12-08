@@ -6,6 +6,7 @@ mod dark;
 pub mod edit;
 pub mod engine;
 pub mod layout;
+pub mod marks;
 pub mod state;
 #[cfg(test)]
 mod testpdf;

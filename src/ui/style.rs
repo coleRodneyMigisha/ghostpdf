@@ -28,6 +28,20 @@ window.ghostpdf {{ background: {bg}; color: {fg}; }}
 .panel list > row {{ padding: 3px 0; min-height: 0; color: {fg}; }}
 .panel list > row:selected {{ background: transparent; color: {head}; box-shadow: inset 2px 0 {head}; font-weight: bold; }}
 .panel .number {{ color: {muted}; padding: 0 4px; }}
+
+.markbar {{ background: #1c1c1c; border: 1px solid {rule}; border-radius: 7px; padding: 3px; font-family: "{font}", monospace; }}
+.markbar button {{ min-width: 22px; min-height: 22px; padding: 0 3px; background: #2e2e2e; color: #dad9c7; border: none; box-shadow: none; border-radius: 4px; font-weight: bold; }}
+.markbar button:hover {{ background: #454545; }}
+.markbar button.dot {{ border-radius: 11px; color: #000; border: 2px solid transparent; }}
+.markbar button.dot.current {{ border-color: #fff; }}
+.markbar button.c0 {{ background: #ffe14d; }}
+.markbar button.c1 {{ background: #7ee787; }}
+.markbar button.c2 {{ background: #ff8fc7; }}
+.markbar button.c3 {{ background: #7cc7ff; }}
+.editor {{ background: {bg}; border: 1px solid {warn}; border-radius: 8px; padding: 8px; font-family: "{font}", monospace; font-size: {size}pt; }}
+.editor textview, .editor textview text {{ background: {bg}; color: {fg}; caret-color: {accent}; }}
+.editor .hint {{ color: {muted}; }}
+.editor button {{ background: none; border: none; box-shadow: none; color: {accent}; font-weight: bold; min-height: 0; padding: 0 4px; }}
 paned > separator {{ min-width: 1px; min-height: 1px; background-image: none; background-color: {rule}; background-clip: content-box; }}
 "#,
         bg = hex(t.background),

@@ -22,6 +22,8 @@ pub struct State {
     pub panel_visible: bool,
     pub panel_width: i32,
     pub zoom: f64,
+    /// Which of the four mark colours was used last.
+    pub mark_colour: usize,
     /// Most recently used last.
     pub positions: Vec<Position>,
 }
@@ -33,6 +35,7 @@ impl Default for State {
             panel_visible: false,
             panel_width: 280,
             zoom: 1.0,
+            mark_colour: 0,
             positions: Vec::new(),
         }
     }
@@ -41,6 +44,7 @@ impl Default for State {
 impl State {
     fn clamp(mut self) -> State {
         self.panel_width = self.panel_width.clamp(160, 900);
+        self.mark_colour = self.mark_colour.min(crate::marks::COLOURS.len() - 1);
         if !self.zoom.is_finite() {
             self.zoom = 1.0;
         }
