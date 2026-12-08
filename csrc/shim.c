@@ -276,6 +276,50 @@ static pdf_document *gp_pdf(gp_doc *d)
     return pdf;
 }
 
+/* MuPDF's page copy leaves annotations behind, so bring them over: highlights,
+ * notes, drawings and the like. Links and popups point at pages of the source
+ * and are not copied. */
+static void gp_copy_marks(fz_context *ctx, pdf_graft_map *map, pdf_document *dst, int to,
+                          pdf_document *src, int from)
+{
+    pdf_obj *annots = pdf_dict_get(ctx, pdf_lookup_page_obj(ctx, src, from), PDF_NAME(Annots));
+    pdf_obj *page = pdf_lookup_page_obj(ctx, dst, to);
+    int n = pdf_array_len(ctx, annots);
+    for (int i = 0; i < n; i++) {
+        pdf_obj *annot = pdf_array_get(ctx, annots, i);
+        pdf_obj *type = pdf_dict_get(ctx, annot, PDF_NAME(Subtype));
+        if (pdf_name_eq(ctx, type, PDF_NAME(Link)) || pdf_name_eq(ctx, type, PDF_NAME(Popup))
+            || pdf_name_eq(ctx, type, PDF_NAME(Widget)))
+            continue;
+        pdf_obj *copy = NULL, *grafted = NULL, *ref = NULL;
+        fz_var(copy);
+        fz_var(grafted);
+        fz_var(ref);
+        fz_try(ctx)
+        {
+            copy = pdf_copy_dict(ctx, annot);
+            pdf_dict_del(ctx, copy, PDF_NAME(P));
+            pdf_dict_del(ctx, copy, PDF_NAME(Popup));
+            pdf_dict_del(ctx, copy, PDF_NAME(Parent));
+            pdf_dict_del(ctx, copy, PDF_NAME(IRT));
+            grafted = pdf_graft_mapped_object(ctx, map, copy);
+            ref = pdf_add_object(ctx, dst, grafted);
+            pdf_dict_put(ctx, ref, PDF_NAME(P), page);
+            pdf_obj *list = pdf_dict_get(ctx, page, PDF_NAME(Annots));
+            if (!list)
+                list = pdf_dict_put_array(ctx, page, PDF_NAME(Annots), 4);
+            pdf_array_push(ctx, list, ref);
+        }
+        fz_always(ctx)
+        {
+            pdf_drop_obj(ctx, copy);
+            pdf_drop_obj(ctx, grafted);
+            pdf_drop_obj(ctx, ref);
+        }
+        fz_catch(ctx) fz_rethrow(ctx);
+    }
+}
+
 /* Copy every page of another PDF onto the end. Returns how many, or -1. */
 int gp_append(gp_doc *d, const char *path, char *err, size_t errlen)
 {
@@ -291,10 +335,14 @@ int gp_append(gp_doc *d, const char *path, char *err, size_t errlen)
         other = pdf_open_document(d->ctx, path);
         if (pdf_needs_password(d->ctx, other))
             fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "the file to merge is password-protected");
+        /* Form fields cannot move between files: keep what they show. */
+        pdf_bake_document(d->ctx, other, 0, 1);
         map = pdf_new_graft_map(d->ctx, pdf);
         int n = pdf_count_pages(d->ctx, other);
-        for (int i = 0; i < n; i++)
+        for (int i = 0; i < n; i++) {
             pdf_graft_mapped_page(d->ctx, map, -1, other, i);
+            gp_copy_marks(d->ctx, map, pdf, pdf_count_pages(d->ctx, pdf) - 1, other, i);
+        }
         added = n;
     }
     fz_always(d->ctx)

@@ -506,6 +506,34 @@ mod tests {
     }
 
     #[test]
+    fn a_merged_file_keeps_its_marks() {
+        use crate::marks::{COLOURS, Kind, Shape};
+        let other = testpdf::write("edit-marked", &[(200.0, 100.0)]);
+        let note = Mark {
+            shape: Shape::Note(20.0, 20.0),
+            colour: COLOURS[0],
+            text: "from the other file".into(),
+        };
+        let marked = Plan::unchanged(1).add(0, note, (200.0, 100.0)).unwrap();
+        let source = testpdf::temp("edit-marked-saved");
+        save(&build(&other.0, None, &marked).unwrap(), &source.0).unwrap();
+
+        let base = testpdf::write("edit-base", &[(100.0, 100.0)]);
+        let plan = Plan::unchanged(1).merge(1, source.0.clone(), 1);
+        let out = testpdf::temp("edit-merged-marks");
+        save(&build(&base.0, None, &plan).unwrap(), &out.0).unwrap();
+        let seen = Document::open(&out.0).unwrap().marks(1);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            (seen[0].kind, seen[0].text.as_str()),
+            (Kind::Note, "from the other file")
+        );
+        // And the copied mark can be changed before saving.
+        let removed = plan.alter(1, Origin::File(0), Change::Remove).unwrap();
+        assert!(build(&base.0, None, &removed).unwrap().marks(1).is_empty());
+    }
+
+    #[test]
     fn the_outline_follows_a_moved_page() {
         let file = testpdf::write_rich("edit-outline");
         let (swapped, _) = Plan::unchanged(2).move_to(&[1], 0);
