@@ -240,6 +240,8 @@ impl Win {
             let panes = win.panes.borrow().clone();
             for pane in &panes {
                 pane.keep_note();
+                pane.keep_typed();
+                pane.keep_field();
             }
             let unsaved = win.unsaved();
             if !win.closing_anyway.get() && !unsaved.is_empty() {
@@ -461,8 +463,10 @@ impl Win {
     }
 
     fn save(&self, pane: &Rc<Pane>) {
-        // A note still being typed is part of what is saved.
+        // Anything still being typed is part of what is saved.
         pane.keep_note();
+        pane.keep_typed();
+        pane.keep_field();
         if let Some(doc) = pane.doc() {
             if doc.dirty() {
                 doc.save(|| ());
@@ -533,6 +537,26 @@ impl Win {
     pub fn set_mark_colour(&self, colour: usize) {
         if let Some(app) = self.app.upgrade() {
             app.change_state(|s| s.mark_colour = colour);
+        }
+    }
+
+    /// Colour and size for new text boxes.
+    pub fn text_style(&self) -> (usize, f32) {
+        self.app.upgrade().map_or((0, 12.0), |a| {
+            let s = a.state.borrow();
+            (s.text_colour, s.text_size)
+        })
+    }
+
+    pub fn set_text_colour(&self, colour: usize) {
+        if let Some(app) = self.app.upgrade() {
+            app.change_state(|s| s.text_colour = colour);
+        }
+    }
+
+    pub fn set_text_size(&self, size: f32) {
+        if let Some(app) = self.app.upgrade() {
+            app.change_state(|s| s.text_size = size);
         }
     }
 
@@ -911,6 +935,7 @@ impl Win {
             K::Up | K::k => view.scroll_by(0.0, -60.0),
             K::Left | K::h => view.scroll_by(-60.0, 0.0),
             K::Right | K::l => view.scroll_by(60.0, 0.0),
+            K::space if pane.filling.focus.get().is_some() && pane.press_field() => {}
             K::space if shift => view.screen(-1.0),
             K::space | K::Page_Down => view.screen(1.0),
             K::Page_Up => view.screen(-1.0),
@@ -919,6 +944,21 @@ impl Win {
             K::n => pane.step_hit(true),
             K::N => pane.step_hit(false),
             K::Escape if pane.leave_marking() => {}
+            K::s => pane.sign(false),
+            K::S => pane.sign(true),
+            K::t => pane.set_tool(Tool::Text),
+            K::bracketleft => pane.resize_type(-1.0),
+            K::bracketright => pane.resize_type(1.0),
+            K::Return | K::KP_Enter if pane.filling.focus.get().is_some() => {
+                pane.press_field();
+            }
+            K::ISO_Left_Tab => pane.next_field(false),
+            K::Tab
+                if !self.panel.root.is_visible()
+                    || pane.doc().is_some_and(|d| d.fields.borrow().is_some()) =>
+            {
+                pane.next_field(true);
+            }
             K::Escape => pane.escape(),
             K::m => pane.mark_selection(Kind::Highlight),
             K::u => pane.mark_selection(Kind::Underline),

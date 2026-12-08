@@ -24,6 +24,9 @@ pub struct State {
     pub zoom: f64,
     /// Which of the four mark colours was used last.
     pub mark_colour: usize,
+    /// Colour and size of new text boxes.
+    pub text_colour: usize,
+    pub text_size: f32,
     /// Most recently used last.
     pub positions: Vec<Position>,
 }
@@ -36,6 +39,8 @@ impl Default for State {
             panel_width: 280,
             zoom: 1.0,
             mark_colour: 0,
+            text_colour: 0,
+            text_size: 12.0,
             positions: Vec::new(),
         }
     }
@@ -45,6 +50,11 @@ impl State {
     fn clamp(mut self) -> State {
         self.panel_width = self.panel_width.clamp(160, 900);
         self.mark_colour = self.mark_colour.min(crate::marks::COLOURS.len() - 1);
+        self.text_colour = self.text_colour.min(crate::marks::INKS.len() - 1);
+        if !self.text_size.is_finite() {
+            self.text_size = 12.0;
+        }
+        self.text_size = self.text_size.clamp(6.0, 48.0);
         if !self.zoom.is_finite() {
             self.zoom = 1.0;
         }

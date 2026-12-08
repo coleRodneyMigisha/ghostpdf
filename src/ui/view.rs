@@ -1,10 +1,11 @@
 //! The pages themselves: one column, drawn only where it is visible.
 
+use super::filling::HANDLE;
 use super::marking::Tool;
 use super::pane::Pane;
 use ghostpdf::engine::{Rect, Selection, Target};
 use ghostpdf::layout::{Layout, MAX_ZOOM, MIN_ZOOM};
-use ghostpdf::marks::COLOURS;
+use ghostpdf::marks::{COLOURS, FieldKind, Kind};
 use ghostpdf::theme::Rgb;
 use ghostpdf::worker::{Job, Request};
 use gtk4::prelude::*;
@@ -159,8 +160,13 @@ impl View {
             pane.place_bar();
             // Clicking away keeps what was typed.
             pane.keep_note();
+            pane.keep_typed();
+            pane.keep_field();
             if pane.marking.tool.get() == Tool::Draw {
                 pane.pen(x, y, true);
+                return;
+            }
+            if pane.marking.tool.get() == Tool::None && pane.start_move(x, y) {
                 return;
             }
             if let Some((page, point)) = pane.view.page_point(x, y) {
@@ -175,7 +181,9 @@ impl View {
             let (Some(pane), Some((x, y))) = (weak.upgrade(), g.start_point()) else {
                 return;
             };
-            if pane.marking.tool.get() == Tool::Draw {
+            if pane.filling.moving.get().is_some() {
+                pane.drag_move(dx, dy);
+            } else if pane.marking.tool.get() == Tool::Draw {
                 pane.pen(x + dx, y + dy, false);
             } else if dx.abs() + dy.abs() > 4.0 {
                 pane.view.drag_to(&pane, x + dx, y + dy);
@@ -187,11 +195,25 @@ impl View {
                 return;
             };
             let still = dx.abs() + dy.abs() <= 4.0;
+            if pane.filling.moving.get().is_some() {
+                pane.end_move();
+                return;
+            }
             match pane.marking.tool.get() {
                 Tool::Draw => pane.pen_up(),
                 Tool::Note if still => {
                     if let Some((page, (px, py))) = pane.view.page_point(x, y) {
                         pane.note_at(page, px, py);
+                    }
+                }
+                Tool::Text if still => {
+                    if let Some((page, (px, py))) = pane.view.page_point(x, y) {
+                        pane.type_at(page, px, py);
+                    }
+                }
+                Tool::Sign if still => {
+                    if let Some((page, (px, py))) = pane.view.page_point(x, y) {
+                        pane.place_signature(page, px, py);
                     }
                 }
                 _ if still => pane.view.click(&pane, x, y),
@@ -205,6 +227,10 @@ impl View {
         motion.connect_motion(move |_, x, y| {
             let Some(pane) = weak.upgrade() else { return };
             pane.view.pointer.set((x, y));
+            if pane.marking.tool.get() == Tool::Sign {
+                pane.filling.ghost.set(Some((x, y)));
+                pane.view.area.queue_draw();
+            }
             let name = match (pane.view.link_at(&pane, x, y), pane.view.page_point(x, y)) {
                 (Some(_), _) => "pointer",
                 (None, Some(_)) => "text",
@@ -419,6 +445,11 @@ impl View {
         ))
     }
 
+    /// Logical pixels per point on a page.
+    pub fn scale_of(&self, page: usize) -> f64 {
+        self.layout.borrow().as_ref().map_or(1.0, |l| l.scale(page))
+    }
+
     /// The selected text and its page.
     pub fn selection(&self) -> Option<(usize, Selection)> {
         let s = self.selecting.borrow();
@@ -454,6 +485,16 @@ impl View {
 
     /// A click without a drag: follow a link if there is one.
     fn click(&self, pane: &Rc<Pane>, x: f64, y: f64) {
+        if let Some((page, field)) = pane.field_at(x, y) {
+            pane.marking.chosen.set(None);
+            pane.enter_field(page, &field);
+            // A tick box or round button acts at once.
+            if field.kind == FieldKind::Toggle {
+                pane.press_field();
+            }
+            return;
+        }
+        pane.filling.focus.set(None);
         if pane.choose_mark_at(x, y) {
             return;
         }
@@ -662,6 +703,37 @@ impl View {
                 }
             }
             drop(selecting);
+            let boxed = |r: &Rect, pad: f64| {
+                cr.rectangle(
+                    x + f64::from(r.x0) * unit - pad,
+                    y + f64::from(r.y0) * unit - pad,
+                    f64::from(r.x1 - r.x0) * unit + 2.0 * pad,
+                    f64::from(r.y1 - r.y0) * unit + 2.0 * pad,
+                );
+            };
+            if let Some(fields) = doc.fields.borrow().as_ref() {
+                let focus = pane.filling.focus.get();
+                for (_, f) in fields.iter().filter(|(p, _)| *p == page) {
+                    if f.kind == FieldKind::Other || f.locked {
+                        continue;
+                    }
+                    source(cr, theme.selection, 0.16);
+                    boxed(&f.bounds, 0.0);
+                    let _ = cr.fill();
+                    if focus == Some((page, f.index)) {
+                        source(cr, theme.accent, 1.0);
+                        cr.set_line_width(2.0);
+                        boxed(&f.bounds, 1.0);
+                        let _ = cr.stroke();
+                    }
+                }
+            }
+            if let Some(m) = pane.filling.moving.get().filter(|m| m.page == page) {
+                source(cr, theme.accent, 1.0);
+                cr.set_line_width(1.5);
+                boxed(&m.to, 0.0);
+                let _ = cr.stroke();
+            }
             let chosen = pane.marking.chosen.get().filter(|c| c.0 == page);
             if let Some(mark) = chosen.and_then(|(p, i)| doc.mark(p, i)) {
                 let b = mark.bounds;
@@ -676,6 +748,15 @@ impl View {
                 );
                 let _ = cr.stroke();
                 cr.set_dash(&[], 0.0);
+                if matches!(mark.kind, Kind::TextBox | Kind::Signature) {
+                    cr.rectangle(
+                        x + f64::from(b.x1) * unit - HANDLE / 2.0,
+                        y + f64::from(b.y1) * unit - HANDLE / 2.0,
+                        HANDLE,
+                        HANDLE,
+                    );
+                    let _ = cr.fill();
+                }
             }
             if let Some((on, points)) = pane.marking.stroke.borrow().as_ref()
                 && *on == page
@@ -695,6 +776,37 @@ impl View {
                 let _ = cr.stroke();
             }
         }
+        self.draw_ghost(pane, cr);
+    }
+
+    /// The signature under the pointer, before it is placed.
+    fn draw_ghost(&self, pane: &Pane, cr: &cairo::Context) {
+        let Some((x, y)) = pane.filling.ghost.get() else {
+            return;
+        };
+        let Some((page, _)) = self.page_point(x, y) else {
+            return;
+        };
+        let Some((w, h)) = pane.signature_size(page) else {
+            return;
+        };
+        let signature = pane.filling.signature.borrow();
+        let Some(signature) = signature.as_ref() else {
+            return;
+        };
+        let picture = &signature.picture;
+        let unit = self.scale_of(page);
+        let (w, h) = (f64::from(w) * unit, f64::from(h) * unit);
+        let _ = cr.save();
+        cr.translate(x - w / 2.0, y - h / 2.0);
+        cr.scale(
+            w / f64::from(picture.width()),
+            h / f64::from(picture.height()),
+        );
+        if cr.set_source_surface(picture, 0.0, 0.0).is_ok() {
+            let _ = cr.paint_with_alpha(0.6);
+        }
+        let _ = cr.restore();
     }
 }
 

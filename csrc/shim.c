@@ -404,10 +404,11 @@ int gp_save(gp_doc *d, const char *path, char *err, size_t errlen)
 /* ---- marks (annotations) ---- */
 
 /* Kinds, as the Rust side numbers them. */
-enum { GP_HIGHLIGHT, GP_UNDERLINE, GP_STRIKE, GP_NOTE, GP_DRAWING, GP_OTHER };
+enum { GP_HIGHLIGHT, GP_UNDERLINE, GP_STRIKE, GP_NOTE, GP_DRAWING, GP_OTHER, GP_TYPED,
+       GP_PICTURE };
 
 typedef void (*gp_mark_cb)(void *user, int kind, float x0, float y0, float x1, float y1,
-                           const float *rgb, const char *text, const char *excerpt);
+                           const float *rgb, const char *text, const char *excerpt, float size);
 
 static int gp_kind(enum pdf_annot_type type)
 {
@@ -417,6 +418,8 @@ static int gp_kind(enum pdf_annot_type type)
     case PDF_ANNOT_STRIKE_OUT: return GP_STRIKE;
     case PDF_ANNOT_TEXT: return GP_NOTE;
     case PDF_ANNOT_INK: return GP_DRAWING;
+    case PDF_ANNOT_FREE_TEXT: return GP_TYPED;
+    case PDF_ANNOT_STAMP: return GP_PICTURE;
     default: return GP_OTHER;
     }
 }
@@ -457,7 +460,14 @@ void gp_marks(gp_doc *d, int number, gp_mark_cb mark, gp_rect_cb box, void *user
             fz_rect r = pdf_bound_annot(d->ctx, a);
             float color[4] = { 0, 0, 0, 0 }, rgb[3] = { 0.5f, 0.5f, 0.5f };
             int n = 0;
-            pdf_annot_color(d->ctx, a, &n, color);
+            float size = 0;
+            /* A text box keeps its colour with its type, not as a background. */
+            if (kind == GP_TYPED) {
+                const char *font = NULL;
+                pdf_annot_default_appearance(d->ctx, a, &font, &size, &n, color);
+            } else {
+                pdf_annot_color(d->ctx, a, &n, color);
+            }
             for (int i = 0; i < 3; i++)
                 if (n == 3 || n == 1)
                     rgb[i] = color[n == 3 ? i : 0];
@@ -472,7 +482,7 @@ void gp_marks(gp_doc *d, int number, gp_mark_cb mark, gp_rect_cb box, void *user
                     fz_make_point(last.x1, (last.y0 + last.y1) / 2), 0);
             }
             mark(user, kind, r.x0 - o.x0, r.y0 - o.y0, r.x1 - o.x0, r.y1 - o.y0, rgb,
-                 pdf_annot_contents(d->ctx, a), excerpt ? excerpt : "");
+                 pdf_annot_contents(d->ctx, a), excerpt ? excerpt : "", size);
             for (int i = 0; i < quads; i++) {
                 fz_quad q = pdf_annot_quad_point(d->ctx, a, i);
                 gp_quads(&q, 1, o, box, user);
@@ -490,27 +500,40 @@ void gp_marks(gp_doc *d, int number, gp_mark_cb mark, gp_rect_cb box, void *user
     fz_catch(d->ctx) {}
 }
 
-/* `data` holds `n` boxes (x0 y0 x1 y1) for text marks, one point for a note, or
- * `n` points (x y) of a stroke. */
+/* Text boxes use Helvetica, which every reader has. */
+static void gp_typeface(fz_context *ctx, pdf_annot *a, float size, const float *rgb)
+{
+    pdf_set_annot_default_appearance(ctx, a, "Helv", size, 3, rgb);
+}
+
+/* `data` holds `n` boxes (x0 y0 x1 y1) for text marks, one point for a note, `n`
+ * points (x y) of a stroke, a box and a type size for a text box, or a box for a
+ * picture whose PNG is `image`. */
 int gp_add_mark(gp_doc *d, int number, int kind, const float *rgb, const float *data, int n,
-                const char *text, char *err, size_t errlen)
+                const char *text, const unsigned char *image, size_t image_len, char *err,
+                size_t errlen)
 {
     pdf_page *page = NULL;
     pdf_annot *a = NULL;
     fz_quad *quads = NULL;
     fz_point *points = NULL;
+    fz_buffer *buffer = NULL;
+    fz_image *picture = NULL;
     int ok = 0;
     fz_var(page);
     fz_var(a);
     fz_var(quads);
     fz_var(points);
+    fz_var(buffer);
+    fz_var(picture);
     fz_var(ok);
     fz_try(d->ctx)
     {
-        static const enum pdf_annot_type types[] = { PDF_ANNOT_HIGHLIGHT, PDF_ANNOT_UNDERLINE,
-                                                     PDF_ANNOT_STRIKE_OUT, PDF_ANNOT_TEXT,
-                                                     PDF_ANNOT_INK };
-        if (kind < GP_HIGHLIGHT || kind > GP_DRAWING || n < 1)
+        static const enum pdf_annot_type types[] = {
+            PDF_ANNOT_HIGHLIGHT, PDF_ANNOT_UNDERLINE, PDF_ANNOT_STRIKE_OUT, PDF_ANNOT_TEXT,
+            PDF_ANNOT_INK, PDF_ANNOT_UNKNOWN, PDF_ANNOT_FREE_TEXT, PDF_ANNOT_STAMP
+        };
+        if (kind < GP_HIGHLIGHT || kind > GP_PICTURE || kind == GP_OTHER || n < 1)
             fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "not a mark");
         pdf_document *pdf = gp_pdf(d);
         page = pdf_load_page(d->ctx, pdf, number);
@@ -527,23 +550,51 @@ int gp_add_mark(gp_doc *d, int number, int kind, const float *rgb, const float *
         } else if (kind == GP_NOTE) {
             float x = data[0] + o.x0, y = data[1] + o.y0;
             pdf_set_annot_rect(d->ctx, a, fz_make_rect(x, y, x + 20, y + 20));
-        } else {
+        } else if (kind == GP_DRAWING) {
             points = fz_malloc_array(d->ctx, n, fz_point);
             for (int i = 0; i < n; i++)
                 points[i] = fz_make_point(data[2 * i] + o.x0, data[2 * i + 1] + o.y0);
             pdf_set_annot_ink_list(d->ctx, a, 1, &n, points);
             pdf_set_annot_border_width(d->ctx, a, 2);
+        } else {
+            fz_rect box = fz_make_rect(data[0] + o.x0, data[1] + o.y0, data[2] + o.x0,
+                                       data[3] + o.y0);
+            if (kind == GP_PICTURE) {
+                buffer = fz_new_buffer_from_copied_data(d->ctx, image, image_len);
+                picture = fz_new_image_from_buffer(d->ctx, buffer);
+                pdf_set_annot_rect(d->ctx, a, box);
+                pdf_set_annot_stamp_image(d->ctx, a, picture);
+                pdf_set_annot_rect(d->ctx, a, box);
+            } else {
+                pdf_set_annot_rect(d->ctx, a, box);
+                pdf_set_annot_border_width(d->ctx, a, 0);
+                gp_typeface(d->ctx, a, data[4], rgb);
+            }
         }
-        pdf_set_annot_color(d->ctx, a, 3, rgb);
+        if (kind < GP_TYPED)
+            pdf_set_annot_color(d->ctx, a, 3, rgb);
         if (text[0])
             pdf_set_annot_contents(d->ctx, a, text);
         pdf_update_annot(d->ctx, a);
+        if (kind == GP_PICTURE) {
+            /* MuPDF draws the picture in the page's own directions; turn it
+             * against the page's rotation so it appears upright. */
+            pdf_obj *obj = pdf_annot_obj(d->ctx, a);
+            pdf_obj *page_obj = pdf_lookup_page_obj(d->ctx, pdf, number);
+            int turn = pdf_to_int(d->ctx,
+                                  pdf_dict_get_inheritable(d->ctx, page_obj, PDF_NAME(Rotate)));
+            pdf_obj *ap = pdf_dict_getl(d->ctx, obj, PDF_NAME(AP), PDF_NAME(N), NULL);
+            if (ap && turn % 360)
+                pdf_dict_put_matrix(d->ctx, ap, PDF_NAME(Matrix), fz_rotate((float)turn));
+        }
         ok = 1;
     }
     fz_always(d->ctx)
     {
         fz_free(d->ctx, quads);
         fz_free(d->ctx, points);
+        fz_drop_image(d->ctx, picture);
+        fz_drop_buffer(d->ctx, buffer);
         pdf_drop_annot(d->ctx, a);
         fz_drop_page(d->ctx, (fz_page *)page);
     }
@@ -551,9 +602,10 @@ int gp_add_mark(gp_doc *d, int number, int kind, const float *rgb, const float *
     return ok;
 }
 
-/* `what`: 0 remove, 1 recolour, 2 replace the text. */
-int gp_change_mark(gp_doc *d, int number, int index, int what, const float *rgb, const char *text,
-                   char *err, size_t errlen)
+/* `what`: 0 remove, 1 recolour, 2 replace the text, 3 move to the box in `data`,
+ * 4 set the type size to data[0]. */
+int gp_change_mark(gp_doc *d, int number, int index, int what, const float *rgb,
+                   const float *data, const char *text, char *err, size_t errlen)
 {
     pdf_page *page = NULL;
     int ok = 0;
@@ -570,13 +622,156 @@ int gp_change_mark(gp_doc *d, int number, int index, int what, const float *rgb,
             fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "no such mark");
         if (what == 0) {
             pdf_delete_annot(d->ctx, page, a);
+        } else if (what == 3) {
+            /* The picture or text scales with the box; do not redraw it. */
+            fz_rect o = fz_bound_page(d->ctx, &page->super);
+            fz_rect box = fz_make_rect(data[0] + o.x0, data[1] + o.y0, data[2] + o.x0,
+                                       data[3] + o.y0);
+            pdf_set_annot_rect(d->ctx, a, box);
+            if (pdf_annot_type(d->ctx, a) == PDF_ANNOT_FREE_TEXT)
+                pdf_update_annot(d->ctx, a);
         } else {
-            if (what == 1)
+            int typed = pdf_annot_type(d->ctx, a) == PDF_ANNOT_FREE_TEXT;
+            const char *font = NULL;
+            float size = 12, color[4] = { 0, 0, 0, 0 };
+            int n = 0;
+            if (typed)
+                pdf_annot_default_appearance(d->ctx, a, &font, &size, &n, color);
+            if (what == 1 && typed)
+                gp_typeface(d->ctx, a, size, rgb);
+            else if (what == 1)
                 pdf_set_annot_color(d->ctx, a, 3, rgb);
-            else
+            else if (what == 4 && typed)
+                gp_typeface(d->ctx, a, data[0], n == 3 ? color : rgb);
+            else if (what == 2)
                 pdf_set_annot_contents(d->ctx, a, text);
             pdf_update_annot(d->ctx, a);
         }
+        ok = 1;
+    }
+    fz_always(d->ctx) fz_drop_page(d->ctx, (fz_page *)page);
+    fz_catch(d->ctx) gp_error(err, errlen, fz_caught_message(d->ctx));
+    return ok;
+}
+
+/* The page's quarter turns plus `turn`; returns what the page had, so that it
+ * can be put back with gp_set_rotation. Returns -1 on failure. */
+int gp_turn_page(gp_doc *d, int number, int turn)
+{
+    int was = -1;
+    fz_var(was);
+    fz_try(d->ctx)
+    {
+        pdf_document *pdf = gp_pdf(d);
+        pdf_obj *page = pdf_lookup_page_obj(d->ctx, pdf, number);
+        was = pdf_to_int(d->ctx, pdf_dict_get_inheritable(d->ctx, page, PDF_NAME(Rotate)));
+        was = ((was % 360) + 360) % 360;
+        pdf_dict_put_int(d->ctx, page, PDF_NAME(Rotate), (was + 90 * turn) % 360);
+    }
+    fz_catch(d->ctx) was = -1;
+    return was;
+}
+
+void gp_set_rotation(gp_doc *d, int number, int degrees)
+{
+    fz_try(d->ctx)
+    {
+        pdf_obj *page = pdf_lookup_page_obj(d->ctx, gp_pdf(d), number);
+        pdf_dict_put_int(d->ctx, page, PDF_NAME(Rotate), degrees);
+    }
+    fz_catch(d->ctx) {}
+}
+
+/* ---- form fields ---- */
+
+typedef void (*gp_field_cb)(void *user, int kind, float x0, float y0, float x1, float y1,
+                            const char *value, int locked);
+
+int gp_has_form(gp_doc *d)
+{
+    int has = 0;
+    fz_var(has);
+    fz_try(d->ctx)
+    {
+        pdf_document *pdf = pdf_specifics(d->ctx, d->doc);
+        if (pdf) {
+            pdf_obj *fields = pdf_dict_getp(d->ctx, pdf_trailer(d->ctx, pdf), "Root/AcroForm/Fields");
+            has = pdf_array_len(d->ctx, fields) > 0;
+        }
+    }
+    fz_catch(d->ctx) has = 0;
+    return has;
+}
+
+/* Kinds: 0 text, 1 several lines, 2 tick box or radio, 3 list, 4 other. Each
+ * field is followed by `option` for each entry of its list. */
+void gp_fields(gp_doc *d, int number, gp_field_cb field, gp_text_cb option, void *user)
+{
+    pdf_page *page = NULL;
+    const char **options = NULL;
+    fz_var(page);
+    fz_var(options);
+    fz_try(d->ctx)
+    {
+        page = pdf_load_page(d->ctx, gp_pdf(d), number);
+        fz_rect o = fz_bound_page(d->ctx, &page->super);
+        for (pdf_annot *w = pdf_first_widget(d->ctx, page); w; w = pdf_next_widget(d->ctx, w)) {
+            enum pdf_widget_type type = pdf_widget_type(d->ctx, w);
+            int flags = pdf_annot_field_flags(d->ctx, w);
+            int kind = 4;
+            if (type == PDF_WIDGET_TYPE_TEXT)
+                kind = (flags & PDF_TX_FIELD_IS_MULTILINE) ? 1 : 0;
+            else if (type == PDF_WIDGET_TYPE_CHECKBOX || type == PDF_WIDGET_TYPE_RADIOBUTTON)
+                kind = 2;
+            else if (type == PDF_WIDGET_TYPE_COMBOBOX || type == PDF_WIDGET_TYPE_LISTBOX)
+                kind = 3;
+            fz_rect r = pdf_bound_widget(d->ctx, w);
+            field(user, kind, r.x0 - o.x0, r.y0 - o.y0, r.x1 - o.x0, r.y1 - o.y0,
+                  pdf_annot_field_value(d->ctx, w), (flags & PDF_FIELD_IS_READ_ONLY) != 0);
+            if (kind == 3) {
+                int n = pdf_choice_widget_options(d->ctx, w, 0, NULL);
+                if (n > 0 && n <= 2000) {
+                    options = fz_malloc_array(d->ctx, n, const char *);
+                    pdf_choice_widget_options(d->ctx, w, 0, options);
+                    for (int i = 0; i < n; i++)
+                        option(user, options[i]);
+                    fz_free(d->ctx, options);
+                    options = NULL;
+                }
+            }
+        }
+    }
+    fz_always(d->ctx)
+    {
+        fz_free(d->ctx, options);
+        fz_drop_page(d->ctx, (fz_page *)page);
+    }
+    fz_catch(d->ctx) {}
+}
+
+/* Type or choose `value`, or with a null value press the tick box or button. */
+int gp_fill(gp_doc *d, int number, int index, const char *value, char *err, size_t errlen)
+{
+    pdf_page *page = NULL;
+    int ok = 0;
+    fz_var(page);
+    fz_var(ok);
+    fz_try(d->ctx)
+    {
+        page = pdf_load_page(d->ctx, gp_pdf(d), number);
+        pdf_annot *w = pdf_first_widget(d->ctx, page);
+        for (int i = 0; w && i < index; i++)
+            w = pdf_next_widget(d->ctx, w);
+        if (!w)
+            fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "no such field");
+        enum pdf_widget_type type = pdf_widget_type(d->ctx, w);
+        if (!value)
+            pdf_toggle_widget(d->ctx, w);
+        else if (type == PDF_WIDGET_TYPE_COMBOBOX || type == PDF_WIDGET_TYPE_LISTBOX)
+            pdf_set_choice_field_value(d->ctx, w, value);
+        else if (!pdf_set_text_field_value(d->ctx, w, value))
+            fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "the form does not accept that value");
+        pdf_update_page(d->ctx, page);
         ok = 1;
     }
     fz_always(d->ctx) fz_drop_page(d->ctx, (fz_page *)page);

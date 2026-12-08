@@ -4,7 +4,7 @@
 use crate::dark;
 use crate::edit::{self, Plan, Stamp};
 use crate::engine::{Bitmap, Document, Heading, Link, Rect, Selection};
-use crate::marks::Seen;
+use crate::marks::{Field, Seen};
 use crate::theme::Rgb;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -47,6 +47,8 @@ pub enum Request {
     Marks(usize),
     /// Every mark in the document.
     AllMarks,
+    /// Every form field in the document.
+    Fields,
     /// Show the file with this plan applied. Answered with `Opened`.
     Edit(Plan),
     /// Write the file with `plan` applied to `to`. With `expect`, only if the
@@ -65,6 +67,7 @@ pub enum Reply {
     Opened {
         sizes: Vec<(f32, f32)>,
         outline: Vec<Heading>,
+        form: bool,
     },
     Failed(String),
     Rendered {
@@ -91,6 +94,7 @@ pub enum Reply {
         marks: Vec<Seen>,
     },
     AllMarks(Vec<(usize, Seen)>),
+    Fields(Vec<(usize, Field)>),
     /// An edit could not be applied; the view is unchanged.
     EditFailed(String),
     Saved {
@@ -219,6 +223,11 @@ fn run(path: PathBuf, requests: &mpsc::Receiver<Request>, replies: &async_channe
                     page,
                     marks: doc.marks(page),
                 }),
+                Request::Fields => {
+                    let all =
+                        (0..count).flat_map(|p| doc.fields(p).into_iter().map(move |f| (p, f)));
+                    send(Reply::Fields(all.take(5000).collect()))
+                }
                 Request::AllMarks => {
                     let all = (0..count)
                         .filter(|&p| doc.has_marks(p))
@@ -295,6 +304,7 @@ fn opened(doc: &Document, count: usize) -> Reply {
     Reply::Opened {
         sizes,
         outline: doc.outline(),
+        form: doc.has_form(),
     }
 }
 

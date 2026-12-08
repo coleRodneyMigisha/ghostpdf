@@ -81,6 +81,23 @@ A small bar over a selection offers the same. Ctrl+Enter keeps a note and Esc
 drops it. The side panel's "marks" tab lists every mark in the file. Marks are
 standard PDF annotations, written when you press Ctrl+S.
 
+## Forms, signing and typing
+
+| Key | Action |
+|---|---|
+| Tab, Shift+Tab | next, previous form field; Space ticks a box |
+| S | place your signature (the first time, draw it or use a PNG) |
+| Shift+S | make a new signature |
+| T | a text box; Ctrl+Enter keeps it |
+| [ and ] | smaller, bigger type |
+| 1 2 3 4 | text in black, blue, red, green |
+
+Drag a text box or signature to move it, pull its corner to resize it, or press
+Delete. The signature is a picture, kept in `~/.local/share/ghostpdf/` for you
+alone; it is not a certificate signature. Forms made only with the old XFA
+standard cannot be filled, and scripts inside forms do not run. Merging a file
+keeps what its form fields show, but they can no longer be edited.
+
 ## Settings
 
 `~/.config/ghostpdf/config.toml` is written with comments on first run: font,

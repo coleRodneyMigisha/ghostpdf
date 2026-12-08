@@ -1,7 +1,7 @@
 //! Safe wrapper around the C shim. A `Document` stays on the thread that opened
 //! it (MuPDF contexts are not shareable), which the raw pointer enforces.
 
-use crate::marks::{Change, Kind, Mark, Seen, Shape};
+use crate::marks::{Change, Field, FieldKind, Fill, Kind, Mark, Seen, Shape};
 use std::ffi::{CStr, CString, c_char, c_float, c_int, c_uchar, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -62,6 +62,20 @@ unsafe extern "C" {
         data: *const c_float,
         n: c_int,
         text: *const c_char,
+        image: *const c_uchar,
+        image_len: usize,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn gp_turn_page(d: *mut RawDoc, number: c_int, turn: c_int) -> c_int;
+    fn gp_set_rotation(d: *mut RawDoc, number: c_int, degrees: c_int);
+    fn gp_has_form(d: *mut RawDoc) -> c_int;
+    fn gp_fields(d: *mut RawDoc, number: c_int, field: FieldCb, option: TextCb, user: *mut c_void);
+    fn gp_fill(
+        d: *mut RawDoc,
+        number: c_int,
+        index: c_int,
+        value: *const c_char,
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
@@ -71,6 +85,7 @@ unsafe extern "C" {
         index: c_int,
         what: c_int,
         rgb: *const c_float,
+        data: *const c_float,
         text: *const c_char,
         err: *mut c_char,
         errlen: usize,
@@ -109,6 +124,17 @@ type MarkCb = unsafe extern "C" fn(
     *const c_float,
     *const c_char,
     *const c_char,
+    c_float,
+);
+type FieldCb = unsafe extern "C" fn(
+    *mut c_void,
+    c_int,
+    c_float,
+    c_float,
+    c_float,
+    c_float,
+    *const c_char,
+    c_int,
 );
 type OutlineCb = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, c_int);
 type LinkCb =
@@ -221,13 +247,15 @@ unsafe extern "C" fn set_text(user: *mut c_void, text: *const c_char) {
 }
 
 /// The order is the shim's numbering of kinds.
-const KINDS: [Kind; 6] = [
+const KINDS: [Kind; 8] = [
     Kind::Highlight,
     Kind::Underline,
     Kind::Strike,
     Kind::Note,
     Kind::Drawing,
     Kind::Other,
+    Kind::TextBox,
+    Kind::Signature,
 ];
 
 unsafe extern "C" fn push_mark(
@@ -240,6 +268,7 @@ unsafe extern "C" fn push_mark(
     rgb: *const c_float,
     text: *const c_char,
     excerpt: *const c_char,
+    size: c_float,
 ) {
     // SAFETY: see above; `rgb` holds three values.
     let (out, rgb, text, excerpt) = unsafe {
@@ -263,7 +292,50 @@ unsafe extern "C" fn push_mark(
         colour: [byte(rgb[0]), byte(rgb[1]), byte(rgb[2])],
         text,
         excerpt,
+        size,
     });
+}
+
+const FIELD_KINDS: [FieldKind; 5] = [
+    FieldKind::Text,
+    FieldKind::Multiline,
+    FieldKind::Toggle,
+    FieldKind::Choice,
+    FieldKind::Other,
+];
+
+unsafe extern "C" fn push_field(
+    user: *mut c_void,
+    kind: c_int,
+    x0: c_float,
+    y0: c_float,
+    x1: c_float,
+    y1: c_float,
+    value: *const c_char,
+    locked: c_int,
+) {
+    // SAFETY: see above.
+    let (out, value) = unsafe { (&mut *user.cast::<Vec<Field>>(), owned(value)) };
+    out.push(Field {
+        index: out.len(),
+        kind: usize::try_from(kind)
+            .ok()
+            .and_then(|k| FIELD_KINDS.get(k))
+            .copied()
+            .unwrap_or(FieldKind::Other),
+        bounds: Rect { x0, y0, x1, y1 },
+        value,
+        options: Vec::new(),
+        locked: locked != 0,
+    });
+}
+
+unsafe extern "C" fn push_option(user: *mut c_void, option: *const c_char) {
+    // SAFETY: see above.
+    let (out, option) = unsafe { (&mut *user.cast::<Vec<Field>>(), owned(option)) };
+    if let Some(field) = out.last_mut() {
+        field.options.push(option);
+    }
 }
 
 unsafe extern "C" fn push_mark_box(
@@ -495,19 +567,22 @@ impl Document {
 
     pub fn add_mark(&self, page: usize, mark: &Mark) -> Result<(), String> {
         let number = c_int::try_from(page).map_err(|_| "no such page".to_string())?;
+        let corners = |r: &Rect| vec![r.x0, r.y0, r.x1, r.y1];
+        let mut image: &[u8] = &[];
         let (data, n): (Vec<f32>, usize) = match &mark.shape {
-            Shape::Text(_, boxes) => (
-                boxes
-                    .iter()
-                    .flat_map(|r| [r.x0, r.y0, r.x1, r.y1])
-                    .collect(),
-                boxes.len(),
-            ),
+            Shape::Text(_, boxes) => (boxes.iter().flat_map(corners).collect(), boxes.len()),
             Shape::Note(x, y) => (vec![*x, *y], 1),
             Shape::Stroke(points) => (
                 points.iter().flat_map(|&(x, y)| [x, y]).collect(),
                 points.len(),
             ),
+            Shape::Typed { bounds, size } => {
+                (corners(bounds).into_iter().chain([*size]).collect(), 1)
+            }
+            Shape::Picture { bounds, png } => {
+                image = png;
+                (corners(bounds), 1)
+            }
         };
         let kind = KINDS
             .iter()
@@ -517,7 +592,8 @@ impl Document {
         let text = CString::new(mark.text.replace('\0', "")).map_err(|e| e.to_string())?;
         let rgb = floats(mark.colour);
         let mut err = ErrBuf::new();
-        // SAFETY: `data` holds the numbers the shim reads for this kind and `n`.
+        // SAFETY: `data` holds the numbers the shim reads for this kind and `n`,
+        // and `image` is passed with its length.
         let ok = unsafe {
             gp_add_mark(
                 self.raw.as_ptr(),
@@ -527,6 +603,8 @@ impl Document {
                 data.as_ptr(),
                 n,
                 text.as_ptr(),
+                image.as_ptr(),
+                image.len(),
                 err.ptr(),
                 err.len(),
             )
@@ -537,15 +615,17 @@ impl Document {
     pub fn change_mark(&self, page: usize, index: usize, change: &Change) -> Result<(), String> {
         let number = c_int::try_from(page).map_err(|_| "no such page".to_string())?;
         let index = c_int::try_from(index).map_err(|_| "no such mark".to_string())?;
-        let (what, colour, text) = match change {
-            Change::Remove => (0, [0; 3], ""),
-            Change::Colour(c) => (1, *c, ""),
-            Change::Text(t) => (2, [0; 3], t.as_str()),
+        let (what, colour, data, text) = match change {
+            Change::Remove => (0, [0; 3], [0.0; 4], ""),
+            Change::Colour(c) => (1, *c, [0.0; 4], ""),
+            Change::Text(t) => (2, [0; 3], [0.0; 4], t.as_str()),
+            Change::Bounds(r) => (3, [0; 3], [r.x0, r.y0, r.x1, r.y1], ""),
+            Change::Size(s) => (4, [0; 3], [*s, 0.0, 0.0, 0.0], ""),
         };
         let text = CString::new(text.replace('\0', "")).map_err(|e| e.to_string())?;
         let rgb = floats(colour);
         let mut err = ErrBuf::new();
-        // SAFETY: valid pointers for the call.
+        // SAFETY: valid pointers for the call; `data` holds four numbers.
         let ok = unsafe {
             gp_change_mark(
                 self.raw.as_ptr(),
@@ -553,7 +633,76 @@ impl Document {
                 index,
                 what,
                 rgb.as_ptr(),
+                data.as_ptr(),
                 text.as_ptr(),
+                err.ptr(),
+                err.len(),
+            )
+        };
+        if ok != 0 { Ok(()) } else { Err(err.message()) }
+    }
+
+    /// Run `work` with the page turned a further `turn` quarters, so that places
+    /// given as the owner saw the page land where they were meant.
+    pub fn turned(
+        &self,
+        page: usize,
+        turn: u8,
+        work: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if turn.is_multiple_of(4) {
+            return work();
+        }
+        let number = c_int::try_from(page).map_err(|_| "no such page".to_string())?;
+        // SAFETY: `raw` is open until drop.
+        let was = unsafe { gp_turn_page(self.raw.as_ptr(), number, c_int::from(turn % 4)) };
+        if was < 0 {
+            return Err("no such page".into());
+        }
+        let result = work();
+        // SAFETY: as above.
+        unsafe { gp_set_rotation(self.raw.as_ptr(), number, was) };
+        result
+    }
+
+    pub fn has_form(&self) -> bool {
+        // SAFETY: `raw` is open until drop.
+        unsafe { gp_has_form(self.raw.as_ptr()) != 0 }
+    }
+
+    pub fn fields(&self, page: usize) -> Vec<Field> {
+        let mut out: Vec<Field> = Vec::new();
+        if let Ok(number) = c_int::try_from(page) {
+            // SAFETY: `out` outlives the call and matches both callbacks' type.
+            unsafe {
+                gp_fields(
+                    self.raw.as_ptr(),
+                    number,
+                    push_field,
+                    push_option,
+                    (&raw mut out).cast(),
+                )
+            };
+        }
+        out
+    }
+
+    pub fn fill(&self, page: usize, index: usize, fill: &Fill) -> Result<(), String> {
+        let number = c_int::try_from(page).map_err(|_| "no such page".to_string())?;
+        let index = c_int::try_from(index).map_err(|_| "no such field".to_string())?;
+        let value = match fill {
+            Fill::Value(v) => Some(CString::new(v.replace('\0', "")).map_err(|e| e.to_string())?),
+            Fill::Press => None,
+        };
+        let value = value.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+        let mut err = ErrBuf::new();
+        // SAFETY: `value` is null or NUL-terminated and lives through the call.
+        let ok = unsafe {
+            gp_fill(
+                self.raw.as_ptr(),
+                number,
+                index,
+                value,
                 err.ptr(),
                 err.len(),
             )

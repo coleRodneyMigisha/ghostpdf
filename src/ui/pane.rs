@@ -1,6 +1,7 @@
 //! One pane: a notice bar, the pages and a status line.
 
 use super::doc::{Doc, Status};
+use super::filling::Filling;
 use super::marking::{Marking, Tool};
 use super::view::View;
 use super::window::Win;
@@ -44,6 +45,7 @@ pub struct Pane {
     pub root: gtk4::Box,
     pub view: View,
     pub marking: Marking,
+    pub filling: Filling,
     pub win: Weak<Win>,
     pub doc: RefCell<Option<Rc<Doc>>>,
     pub thumb_wants: RefCell<Vec<Job>>,
@@ -83,6 +85,7 @@ impl Pane {
 
         let view = View::new();
         let marking = Marking::new(&view.overlay);
+        let filling = Filling::new(&view.overlay);
 
         let status = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
         status.add_css_class("statusline");
@@ -123,6 +126,7 @@ impl Pane {
             root,
             view,
             marking,
+            filling,
             win: Rc::downgrade(win),
             doc: RefCell::default(),
             thumb_wants: RefCell::default(),
@@ -142,6 +146,7 @@ impl Pane {
         });
         View::connect(&pane);
         Marking::connect(&pane);
+        Filling::connect(&pane);
         pane.connect_entries();
         pane.update_status();
         pane
@@ -231,6 +236,7 @@ impl Pane {
         *self.find.borrow_mut() = Find::default();
         self.show_notice(Notice::Hidden, "");
         self.view.reset(place);
+        self.filling.focus.set(None);
         self.status_changed();
     }
 
@@ -325,6 +331,8 @@ impl Pane {
             Tool::None => "",
             Tool::Note => "note: click the page",
             Tool::Draw => "draw",
+            Tool::Text => "text: click the page",
+            Tool::Sign => "sign: click to place",
         };
         self.tool_label.set_text(tool);
         self.tool_label.set_visible(!tool.is_empty());

@@ -64,6 +64,73 @@ pub fn write_rich(name: &str) -> Temp {
     assemble(name, &objects)
 }
 
+/// One page with a text field, a tick box and a drop-down list.
+pub fn write_form(name: &str) -> Temp {
+    let on = "0 0 0 rg 2 2 10 10 re f";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 6 0 R] \
+         /DR << /Font << /Helv 7 0 R >> >> /DA (/Helv 0 Tf 0 g) >> >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R 5 0 R 6 0 R] >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [20 150 180 170] /P 3 0 R \
+         /DA (/Helv 12 Tf 0 g) >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /Rect [20 110 34 124] /P 3 0 R \
+         /V /Off /AS /Off /AP << /N << /Yes 8 0 R /Off 9 0 R >> >> >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (town) /Rect [20 70 120 90] \
+         /P 3 0 R /Opt [(Gulu) (Kampala)] /DA (/Helv 12 Tf 0 g) >>"
+            .to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 14 14] /Length {} >>\nstream\n{on}\nendstream",
+            on.len()
+        ),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 14 14] /Length 0 >>\nstream\n\nendstream"
+            .to_string(),
+    ];
+    assemble(name, &objects)
+}
+
+/// An 8 x 4 PNG: the left half opaque black, the right half transparent.
+pub fn half_black_png() -> Vec<u8> {
+    fn crc(data: &[u8]) -> u32 {
+        !data.iter().fold(!0u32, |c, &b| {
+            (0..8).fold(c ^ u32::from(b), |c, _| (c >> 1) ^ (0xedb8_8320 * (c & 1)))
+        })
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend(kind);
+        out.extend(data);
+        let sum = crc(&out[start..]);
+        out.extend(sum.to_be_bytes());
+    }
+    let row: Vec<u8> = std::iter::once(0)
+        .chain((0..8).flat_map(|x| [0, 0, 0, if x < 4 { 255 } else { 0 }]))
+        .collect();
+    let raw = row.repeat(4);
+    // A zlib stream holding the bytes uncompressed.
+    let (a, b) = raw.iter().fold((1u32, 0u32), |(a, b), &x| {
+        let a = (a + u32::from(x)) % 65521;
+        (a, (b + a) % 65521)
+    });
+    let len = raw.len() as u16;
+    let mut z = vec![0x78, 0x01, 0x01];
+    z.extend(len.to_le_bytes());
+    z.extend((!len).to_le_bytes());
+    z.extend(&raw);
+    z.extend(((b << 16) | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, b"IHDR", &[0, 0, 0, 8, 0, 0, 0, 4, 8, 6, 0, 0, 0]);
+    chunk(&mut out, b"IDAT", &z);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
 fn assemble(name: &str, objects: &[String]) -> Temp {
     let mut out = String::from("%PDF-1.7\n");
     let mut offsets = Vec::new();

@@ -2,7 +2,7 @@
 //! what was marked on them. The file on disk is only written on save.
 
 use crate::engine::Document;
-use crate::marks::{Change, Mark};
+use crate::marks::{Change, Fill, Mark, Shape};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -21,6 +21,8 @@ pub struct Item {
 pub struct Added {
     pub source: usize,
     pub page: usize,
+    /// How the page was turned when the mark was placed.
+    pub turn: u8,
     pub mark: Mark,
 }
 
@@ -30,7 +32,17 @@ pub struct Altered {
     pub source: usize,
     pub page: usize,
     pub index: usize,
+    pub turn: u8,
     pub change: Change,
+}
+
+/// A change to form field number `index` of a source page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Filled {
+    pub source: usize,
+    pub page: usize,
+    pub index: usize,
+    pub fill: Fill,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -40,6 +52,7 @@ pub struct Plan {
     pub pages: Vec<Item>,
     pub added: Vec<Added>,
     pub altered: Vec<Altered>,
+    pub filled: Vec<Filled>,
 }
 
 /// Where a mark shown on a page came from.
@@ -72,17 +85,37 @@ impl Plan {
         self.pages == Plan::unchanged(count).pages
     }
 
-    /// Mark shown page `at`. `shape` is in the shown page's own coordinates.
-    pub fn add(&self, at: usize, mark: Mark, shown: (f32, f32)) -> Option<Plan> {
+    /// Put a new mark on shown page `at`.
+    pub fn add(&self, at: usize, mark: Mark) -> Option<Plan> {
         let item = self.pages.get(at)?;
         let mut next = self.clone();
         next.added.push(Added {
             source: item.source,
             page: item.page,
-            mark: Mark {
-                shape: mark.shape.unturned(item.turn, shown),
-                ..mark
-            },
+            turn: item.turn,
+            mark,
+        });
+        Some(next)
+    }
+
+    /// Type into, choose or press field number `index` of shown page `at`.
+    pub fn fill(&self, at: usize, index: usize, fill: Fill) -> Option<Plan> {
+        let item = self.pages.get(at)?;
+        let mut next = self.clone();
+        // A newer value replaces the older; presses add up.
+        if matches!(fill, Fill::Value(_)) {
+            next.filled.retain(|f| {
+                !(f.source == item.source
+                    && f.page == item.page
+                    && f.index == index
+                    && matches!(f.fill, Fill::Value(_)))
+            });
+        }
+        next.filled.push(Filled {
+            source: item.source,
+            page: item.page,
+            index,
+            fill,
         });
         Some(next)
     }
@@ -111,7 +144,7 @@ impl Plan {
             .map(Origin::File)
     }
 
-    /// Remove, recolour or reword the mark of that origin on page `at`.
+    /// Remove or change the mark of that origin on page `at`.
     pub fn alter(&self, at: usize, origin: Origin, change: Change) -> Option<Plan> {
         let item = self.pages.get(at)?;
         let mut next = self.clone();
@@ -122,6 +155,18 @@ impl Plan {
                 }
                 Change::Colour(c) => next.added.get_mut(i)?.mark.colour = c,
                 Change::Text(t) => next.added.get_mut(i)?.mark.text = t,
+                Change::Bounds(to) => {
+                    let added = next.added.get_mut(i)?;
+                    match &mut added.mark.shape {
+                        Shape::Typed { bounds, .. } | Shape::Picture { bounds, .. } => *bounds = to,
+                        _ => return None,
+                    }
+                    added.turn = item.turn;
+                }
+                Change::Size(to) => match &mut next.added.get_mut(i)?.mark.shape {
+                    Shape::Typed { size, .. } => *size = to,
+                    _ => return None,
+                },
             },
             Origin::File(index) => {
                 // A later change of the same sort replaces the earlier one.
@@ -135,6 +180,7 @@ impl Plan {
                     source: item.source,
                     page: item.page,
                     index,
+                    turn: item.turn,
                     change,
                 });
             }
@@ -286,10 +332,15 @@ pub fn build(original: &Path, password: Option<&str>, plan: &Plan) -> Result<Doc
     let mut altered: Vec<&Altered> = plan.altered.iter().collect();
     altered.sort_by_key(|a| (a.change == Change::Remove, std::cmp::Reverse(a.index)));
     for a in altered {
-        doc.change_mark(starts[a.source] + a.page, a.index, &a.change)?;
+        let page = starts[a.source] + a.page;
+        doc.turned(page, a.turn, || doc.change_mark(page, a.index, &a.change))?;
     }
     for a in &plan.added {
-        doc.add_mark(starts[a.source] + a.page, &a.mark)?;
+        let page = starts[a.source] + a.page;
+        doc.turned(page, a.turn, || doc.add_mark(page, &a.mark))?;
+    }
+    for f in &plan.filled {
+        doc.fill(starts[f.source] + f.page, f.index, &f.fill)?;
     }
     // Rearranging drops the file's structure tags, so only when pages changed.
     if plan.merged.is_empty() && plan.same_pages(total) {
@@ -378,7 +429,7 @@ mod tests {
         // The file had three marks on page 1; remove the first and add one.
         let p = Plan::unchanged(2);
         let p = p.alter(1, Origin::File(0), Change::Remove).unwrap();
-        let p = p.add(1, mark(1), (100.0, 100.0)).unwrap();
+        let p = p.add(1, mark(1)).unwrap();
         assert_eq!(p.origin(1, 0, 3), Some(Origin::File(1)));
         assert_eq!(p.origin(1, 1, 3), Some(Origin::File(2)));
         assert_eq!(p.origin(1, 2, 3), Some(Origin::Added(0)));
@@ -422,7 +473,7 @@ mod tests {
         };
         let mut plan = Plan::unchanged(2);
         for m in [highlight, note, ink] {
-            plan = plan.add(0, m, (200.0, 100.0)).unwrap();
+            plan = plan.add(0, m).unwrap();
         }
         // Then swap the pages: the marks go with theirs.
         let (plan, _) = plan.move_to(&[1], 0);
@@ -506,6 +557,166 @@ mod tests {
     }
 
     #[test]
+    fn fills_a_form_and_keeps_the_values() {
+        use crate::marks::FieldKind;
+        let file = testpdf::write_form("edit-form");
+        let doc = Document::open(&file.0).unwrap();
+        assert!(doc.has_form());
+        let fields = doc.fields(0);
+        let kinds: Vec<_> = fields.iter().map(|f| f.kind).collect();
+        assert_eq!(
+            kinds,
+            [FieldKind::Text, FieldKind::Toggle, FieldKind::Choice]
+        );
+        assert_eq!(fields[2].options, ["Gulu", "Kampala"]);
+        let plan = Plan::unchanged(1)
+            .fill(0, 0, Fill::Value("typo".into()))
+            .and_then(|p| p.fill(0, 0, Fill::Value("Amina é".into())))
+            .and_then(|p| p.fill(0, 1, Fill::Press))
+            .and_then(|p| p.fill(0, 2, Fill::Value("Kampala".into())))
+            .unwrap();
+        assert_eq!(plan.filled.len(), 3);
+        let out = testpdf::temp("edit-form-out");
+        save(&build(&file.0, None, &plan).unwrap(), &out.0).unwrap();
+        let after = Document::open(&out.0).unwrap().fields(0);
+        assert_eq!(after[0].value, "Amina é");
+        assert_ne!(after[1].value, "Off");
+        assert_eq!(after[2].value, "Kampala");
+    }
+
+    /// The share of dark pixels in a region given in points.
+    fn ink(doc: &Document, area: (f32, f32, f32, f32)) -> f32 {
+        let bitmap = doc.render(0, 1.0).unwrap();
+        let (mut dark, mut all) = (0, 0);
+        for y in area.1 as u32..area.3 as u32 {
+            for x in area.0 as u32..area.2 as u32 {
+                let at = ((y * bitmap.width + x) * 4) as usize;
+                all += 1;
+                dark += i32::from(bitmap.pixels[at + 1] < 100);
+            }
+        }
+        dark as f32 / all.max(1) as f32
+    }
+
+    #[test]
+    fn a_signature_is_upright_on_a_turned_page_and_survives_a_move() {
+        use crate::engine::Rect;
+        use crate::marks::Kind;
+        // A picture whose left half is black and right half clear.
+        let png = testpdf::half_black_png();
+        let file = testpdf::write("edit-sign", &[(200.0, 300.0)]);
+        // Turn the page on its side, then sign it.
+        let turned = Plan::unchanged(1).rotate(&[0]);
+        let bounds = Rect {
+            x0: 100.0,
+            y0: 50.0,
+            x1: 180.0,
+            y1: 90.0,
+        };
+        let mark = Mark {
+            shape: Shape::Picture {
+                bounds,
+                png: png.into(),
+            },
+            colour: [0; 3],
+            text: String::new(),
+        };
+        let plan = turned.add(0, mark).unwrap();
+        let out = testpdf::temp("edit-sign-out");
+        save(&build(&file.0, None, &plan).unwrap(), &out.0).unwrap();
+        let saved = Document::open(&out.0).unwrap();
+        assert_eq!(saved.page_size(0).unwrap(), (300.0, 200.0));
+        assert!(
+            ink(&saved, (104.0, 55.0, 135.0, 85.0)) > 0.9,
+            "left half is black"
+        );
+        assert!(
+            ink(&saved, (145.0, 55.0, 176.0, 85.0)) < 0.1,
+            "right half is clear"
+        );
+        let seen = saved.marks(0);
+        assert_eq!(seen[0].kind, Kind::Signature);
+
+        // Moving the saved signature keeps the picture.
+        let to = Rect {
+            x0: 20.0,
+            y0: 120.0,
+            x1: 100.0,
+            y1: 160.0,
+        };
+        let plan = Plan::unchanged(1)
+            .alter(0, Origin::File(0), Change::Bounds(to))
+            .unwrap();
+        let moved = build(&out.0, None, &plan).unwrap();
+        assert!(ink(&moved, (24.0, 125.0, 55.0, 155.0)) > 0.9);
+        assert!(ink(&moved, (65.0, 125.0, 96.0, 155.0)) < 0.1);
+        assert!(
+            ink(&moved, (104.0, 55.0, 135.0, 85.0)) < 0.1,
+            "gone from the old place"
+        );
+    }
+
+    #[test]
+    fn a_text_box_shows_its_words() {
+        use crate::engine::Rect;
+        use crate::marks::{INKS, Kind};
+        let file = testpdf::write("edit-box", &[(300.0, 200.0)]);
+        let mark = Mark {
+            shape: Shape::Typed {
+                bounds: Rect {
+                    x0: 40.0,
+                    y0: 40.0,
+                    x1: 200.0,
+                    y1: 70.0,
+                },
+                size: 18.0,
+            },
+            colour: INKS[0],
+            text: "Signed in Gulu".into(),
+        };
+        let plan = Plan::unchanged(1).add(0, mark).unwrap();
+        let out = testpdf::temp("edit-box-out");
+        save(&build(&file.0, None, &plan).unwrap(), &out.0).unwrap();
+        let saved = Document::open(&out.0).unwrap();
+        assert!(ink(&saved, (40.0, 40.0, 200.0, 70.0)) > 0.03);
+        let seen = saved.marks(0);
+        assert_eq!((seen[0].kind, seen[0].size), (Kind::TextBox, 18.0));
+        assert_eq!(seen[0].text, "Signed in Gulu");
+        let plan = Plan::unchanged(1)
+            .alter(0, Origin::File(0), Change::Size(30.0))
+            .unwrap();
+        assert_eq!(build(&out.0, None, &plan).unwrap().marks(0)[0].size, 30.0);
+    }
+
+    #[test]
+    fn a_text_box_reads_across_a_turned_page() {
+        use crate::engine::Rect;
+        use crate::marks::INKS;
+        let file = testpdf::write("edit-box-turned", &[(200.0, 300.0)]);
+        let mark = Mark {
+            shape: Shape::Typed {
+                bounds: Rect {
+                    x0: 40.0,
+                    y0: 40.0,
+                    x1: 240.0,
+                    y1: 70.0,
+                },
+                size: 18.0,
+            },
+            colour: INKS[0],
+            text: "MMMMMMMMMMMM".into(),
+        };
+        let plan = Plan::unchanged(1).rotate(&[0]).add(0, mark).unwrap();
+        let out = testpdf::temp("edit-box-turned-out");
+        save(&build(&file.0, None, &plan).unwrap(), &out.0).unwrap();
+        let saved = Document::open(&out.0).unwrap();
+        // Upright, the letters run the length of the box, not down one end.
+        for third in [(45.0, 42.0, 90.0, 66.0), (150.0, 42.0, 200.0, 66.0)] {
+            assert!(ink(&saved, third) > 0.1, "{third:?}");
+        }
+    }
+
+    #[test]
     fn a_merged_file_keeps_its_marks() {
         use crate::marks::{COLOURS, Kind, Shape};
         let other = testpdf::write("edit-marked", &[(200.0, 100.0)]);
@@ -514,7 +725,7 @@ mod tests {
             colour: COLOURS[0],
             text: "from the other file".into(),
         };
-        let marked = Plan::unchanged(1).add(0, note, (200.0, 100.0)).unwrap();
+        let marked = Plan::unchanged(1).add(0, note).unwrap();
         let source = testpdf::temp("edit-marked-saved");
         save(&build(&other.0, None, &marked).unwrap(), &source.0).unwrap();
 

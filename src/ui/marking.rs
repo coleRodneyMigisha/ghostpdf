@@ -2,7 +2,7 @@
 //! editor, the pen, and the mark that is chosen.
 
 use super::pane::Pane;
-use ghostpdf::marks::{COLOURS, Change, Kind, Mark, Shape};
+use ghostpdf::marks::{COLOURS, Change, INKS, Kind, Mark, Shape};
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 use std::cell::{Cell, RefCell};
@@ -14,6 +14,8 @@ pub enum Tool {
     None,
     Note,
     Draw,
+    Text,
+    Sign,
 }
 
 /// A stroke being drawn: its page and points.
@@ -201,6 +203,7 @@ impl Pane {
     pub fn set_tool(&self, tool: Tool) {
         self.marking.tool.set(tool);
         self.marking.stroke.borrow_mut().take();
+        self.filling.ghost.set(None);
         self.view.area.set_cursor_from_name(Some(match tool {
             Tool::None => "default",
             _ => "crosshair",
@@ -212,6 +215,17 @@ impl Pane {
         let Some(win) = self.win.upgrade() else {
             return;
         };
+        // On text boxes 1 to 4 are inks.
+        let boxed = self
+            .chosen_seen()
+            .is_some_and(|(_, m)| m.kind == Kind::TextBox);
+        if boxed || self.marking.tool.get() == Tool::Text {
+            win.set_text_colour(colour);
+            if boxed {
+                self.alter_chosen(Change::Colour(INKS[colour]));
+            }
+            return;
+        }
         win.set_mark_colour(colour);
         if self.marking.chosen.get().is_some() {
             self.alter_chosen(Change::Colour(COLOURS[colour]));
@@ -220,18 +234,19 @@ impl Pane {
     }
 
     fn add(self: &Rc<Self>, page: usize, shape: Shape, text: String) {
-        let Some((doc, plan)) = self.editable() else {
-            return;
-        };
-        let Some(&size) = doc.sizes.borrow().get(page) else {
-            return;
-        };
         let mark = Mark {
             shape,
             colour: COLOURS[self.colour()],
             text,
         };
-        if let Some(next) = plan.add(page, mark, size) {
+        self.add_mark(page, mark);
+    }
+
+    pub fn add_mark(self: &Rc<Self>, page: usize, mark: Mark) {
+        let Some((doc, plan)) = self.editable() else {
+            return;
+        };
+        if let Some(next) = plan.add(page, mark) {
             self.view.clear_selection();
             doc.apply(next);
             self.update_status();
@@ -276,6 +291,13 @@ impl Pane {
         let Some(seen) = self.doc().and_then(|d| d.mark(page, index)) else {
             return;
         };
+        if seen.kind == Kind::TextBox {
+            self.retype(page, &seen);
+            return;
+        }
+        if seen.kind == Kind::Signature {
+            return;
+        }
         let writing = Writing::Old { page, index };
         self.open_editor(writing, page, (seen.bounds.x0, seen.bounds.y1), &seen.text);
     }
@@ -325,28 +347,33 @@ impl Pane {
                 }
                 self.set_tool(Tool::None);
             }
-            Writing::Old { page, index } => self.alter(page, index, Change::Text(text)),
+            Writing::Old { page, index } => self.alter(page, index, vec![Change::Text(text)]),
         }
     }
 
-    fn alter(self: &Rc<Self>, page: usize, index: usize, change: Change) {
-        let Some((doc, plan)) = self.editable() else {
+    /// Make one or more changes to a mark, as one step for undo.
+    pub fn alter(self: &Rc<Self>, page: usize, index: usize, changes: Vec<Change>) {
+        let Some((doc, mut plan)) = self.editable() else {
             return;
         };
         let count = doc.marks_on(page).map_or(0, |m| m.len());
-        let next = plan
-            .origin(page, index, count)
-            .and_then(|origin| plan.alter(page, origin, change));
-        if let Some(next) = next {
-            self.marking.chosen.set(None);
-            doc.apply(next);
-            self.update_status();
+        let Some(origin) = plan.origin(page, index, count) else {
+            return;
+        };
+        for change in changes {
+            match plan.alter(page, origin, change) {
+                Some(next) => plan = next,
+                None => return,
+            }
         }
+        self.marking.chosen.set(None);
+        doc.apply(plan);
+        self.update_status();
     }
 
     pub fn alter_chosen(self: &Rc<Self>, change: Change) {
         if let Some((page, index)) = self.marking.chosen.get() {
-            self.alter(page, index, change);
+            self.alter(page, index, vec![change]);
         }
     }
 
@@ -397,7 +424,10 @@ impl Pane {
 
     /// Esc: the innermost thing first. False if there was nothing to leave.
     pub fn leave_marking(&self) -> bool {
-        if self.marking.writing.borrow().is_some() {
+        if self.filling.focus.take().is_some() {
+            self.close_field();
+            self.view.area.queue_draw();
+        } else if self.marking.writing.borrow().is_some() {
             self.drop_note();
         } else if self.marking.tool.get() != Tool::None {
             self.set_tool(Tool::None);
@@ -411,6 +441,10 @@ impl Pane {
 
     /// Forget everything tied to pages that are about to change.
     pub fn reset_marking(&self) {
+        self.close_field();
+        self.drop_typed();
+        self.close_pad();
+        self.filling.moving.set(None);
         self.drop_note();
         self.marking.chosen.set(None);
         self.marking.stroke.borrow_mut().take();

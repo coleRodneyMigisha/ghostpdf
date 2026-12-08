@@ -42,6 +42,10 @@ window.ghostpdf {{ background: {bg}; color: {fg}; }}
 .editor textview, .editor textview text {{ background: {bg}; color: {fg}; caret-color: {accent}; }}
 .editor .hint {{ color: {muted}; }}
 .editor button {{ background: none; border: none; box-shadow: none; color: {accent}; font-weight: bold; min-height: 0; padding: 0 4px; }}
+entry.field, scrolledwindow.field textview, scrolledwindow.field textview text {{ background: #fff; color: #111; caret-color: #111; }}
+entry.field, scrolledwindow.field {{ border: 2px solid {accent}; border-radius: 0; box-shadow: none; outline: none; min-height: 0; min-width: 0; padding: 0 3px; }}
+textview.typed, textview.typed text {{ background: rgba(255,255,255,0.92); caret-color: #111; }}
+textview.typed {{ border: 1px solid {accent}; padding: 1px 2px; }}
 paned > separator {{ min-width: 1px; min-height: 1px; background-image: none; background-color: {rule}; background-clip: content-box; }}
 "#,
         bg = hex(t.background),

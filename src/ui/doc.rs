@@ -5,7 +5,7 @@ use super::pane::Pane;
 use ghostpdf::cache::Cache;
 use ghostpdf::edit::{self, History, Item, Plan, Stamp};
 use ghostpdf::engine::{Heading, Link};
-use ghostpdf::marks::Seen;
+use ghostpdf::marks::{Field, Seen};
 use ghostpdf::worker::{self, Handle, Job, Reply, Request};
 use gtk4::prelude::*;
 use gtk4::{cairo, gio, glib};
@@ -17,6 +17,7 @@ use std::time::Duration;
 
 /// Marks with the page each is on.
 pub type PageMarks = Rc<Vec<(usize, Seen)>>;
+pub type PageFields = Rc<Vec<(usize, Field)>>;
 
 const THUMB_BYTES: usize = 12 << 20;
 
@@ -46,6 +47,8 @@ pub struct Doc {
     /// Every mark in the file, once the panel has asked.
     pub all_marks: RefCell<Option<PageMarks>>,
     all_asked: Cell<bool>,
+    /// The form fields, if the file has a form.
+    pub fields: RefCell<Option<PageFields>>,
     /// Rises when marks change, so pages are drawn again.
     pub rev: Cell<u32>,
     /// The pages on show, to tell a change of marks from a change of pages.
@@ -80,6 +83,7 @@ impl Doc {
             marks_asked: RefCell::default(),
             all_marks: RefCell::default(),
             all_asked: Cell::new(false),
+            fields: RefCell::default(),
             rev: Cell::new(0),
             shown: RefCell::default(),
             keep_pictures: Cell::new(false),
@@ -118,6 +122,8 @@ impl Doc {
     }
 
     fn forget_renders(&self) {
+        // Where fields are depends on the pages; values alone may linger.
+        self.fields.borrow_mut().take();
         self.pages.borrow_mut().clear();
         self.thumbs.borrow_mut().clear();
         self.forget_details();
@@ -362,7 +368,11 @@ impl Doc {
         match reply {
             Reply::NeedPassword { wrong } => self.set_status(Status::Password { wrong }),
             Reply::Failed(why) => self.set_status(Status::Failed(why)),
-            Reply::Opened { sizes, outline } => {
+            Reply::Opened {
+                sizes,
+                outline,
+                form,
+            } => {
                 if self.history.borrow().current().is_none() {
                     self.history.borrow_mut().reset(sizes.len());
                     *self.shown.borrow_mut() = Plan::unchanged(sizes.len()).pages;
@@ -372,6 +382,9 @@ impl Doc {
                     self.forget_details();
                 } else {
                     self.forget_renders();
+                }
+                if form {
+                    self.send(Request::Fields);
                 }
                 *self.sizes.borrow_mut() = Rc::new(sizes);
                 *self.outline.borrow_mut() = Rc::new(outline);
@@ -436,6 +449,16 @@ impl Doc {
             Reply::Marks { page, marks } => {
                 self.marks.borrow_mut().insert(page, Rc::new(marks));
                 for pane in &panes {
+                    pane.view.area.queue_draw();
+                }
+            }
+            Reply::Fields(fields) => {
+                let first = self.fields.borrow().is_none();
+                *self.fields.borrow_mut() = Some(Rc::new(fields));
+                for pane in &panes {
+                    if first && !self.dirty() {
+                        pane.message("this file has a form · Tab moves between fields");
+                    }
                     pane.view.area.queue_draw();
                 }
             }
