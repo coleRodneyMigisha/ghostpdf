@@ -424,7 +424,10 @@ impl Pane {
 
     /// Esc: the innermost thing first. False if there was nothing to leave.
     pub fn leave_marking(&self) -> bool {
-        if self.filling.focus.take().is_some() {
+        if self.has_open_panel() {
+            self.close_pad();
+            self.close_field();
+        } else if self.filling.focus.take().is_some() {
             self.close_field();
             self.view.area.queue_draw();
         } else if self.marking.writing.borrow().is_some() {

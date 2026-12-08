@@ -903,6 +903,9 @@ impl Win {
         if typing {
             return false;
         }
+        if pane.has_open_panel() && !matches!(key, K::Escape | K::Tab | K::ISO_Left_Tab) {
+            return false;
+        }
         if self.panel.in_pages() {
             match key {
                 K::Up => self.panel.step(-1, shift),

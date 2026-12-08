@@ -356,6 +356,11 @@ impl Filling {
 }
 
 impl Pane {
+    /// The drop-down list or the signature pad is open: plain keys are theirs.
+    pub fn has_open_panel(&self) -> bool {
+        self.filling.pad.is_visible() || self.filling.choices_box.is_visible()
+    }
+
     // ---- forms ----
 
     fn field(&self, page: usize, index: usize) -> Option<Field> {
@@ -625,7 +630,9 @@ impl Pane {
         if self.filling.typing.borrow_mut().take().is_some() {
             self.filling.typed.set_visible(false);
             // A fresh buffer, so the old style does not linger.
-            self.filling.typed.set_buffer(None::<&gtk4::TextBuffer>);
+            self.filling
+                .typed
+                .set_buffer(Some(&gtk4::TextBuffer::new(None::<&gtk4::TextTagTable>)));
             self.view.area.grab_focus();
         }
     }
