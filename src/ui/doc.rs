@@ -39,7 +39,6 @@ pub struct Doc {
     failed: RefCell<HashSet<Job>>,
     sent: RefCell<Vec<Job>>,
     panes: RefCell<Vec<Weak<Pane>>>,
-    cache_bytes: usize,
     monitor: RefCell<Option<gio::FileMonitor>>,
     reload_due: Cell<bool>,
 }
@@ -59,7 +58,6 @@ impl Doc {
             failed: RefCell::default(),
             sent: RefCell::default(),
             panes: RefCell::default(),
-            cache_bytes: cache_mb << 20,
             monitor: RefCell::default(),
             reload_due: Cell::new(false),
         });
@@ -165,13 +163,14 @@ impl Doc {
         let mut list = Vec::new();
         {
             let mut pages = self.pages.borrow_mut();
-            // The cache must hold everything wanted, or rendering would never settle.
-            let needed: usize = wants
-                .iter()
-                .flat_map(|w| w.visible.iter().chain(&w.ahead))
-                .map(|j| self.bytes_of(j))
-                .sum();
-            pages.set_budget(self.cache_bytes.max(needed));
+            // What is on screen or next to it stays cached, or it would be
+            // rendered again and again.
+            pages.pin(
+                wants
+                    .iter()
+                    .flat_map(|w| w.visible.iter().chain(&w.ahead).copied())
+                    .collect(),
+            );
             let groups = [
                 wants.iter().flat_map(|w| &w.visible).collect::<Vec<_>>(),
                 wants.iter().flat_map(|w| &w.ahead).collect(),
@@ -183,6 +182,12 @@ impl Doc {
             }
         }
         let mut thumbs = self.thumbs.borrow_mut();
+        thumbs.pin(
+            wants
+                .iter()
+                .flat_map(|w| w.thumbs.iter().copied())
+                .collect(),
+        );
         for job in wants.iter().flat_map(|w| &w.thumbs) {
             if thumbs.get(job).is_none() && !failed.contains(job) && !list.contains(job) {
                 list.push(*job);
@@ -192,17 +197,6 @@ impl Doc {
             *self.sent.borrow_mut() = list.clone();
             self.send(Request::Render(list));
         }
-    }
-
-    fn bytes_of(&self, job: &Job) -> usize {
-        let (w, h) = self
-            .sizes
-            .borrow()
-            .get(job.page)
-            .copied()
-            .unwrap_or((1.0, 1.0));
-        let width = job.width as usize;
-        width * (width as f64 * f64::from(h) / f64::from(w.max(1.0))) as usize * 4
     }
 
     fn receive(self: &Rc<Self>, reply: Reply) {

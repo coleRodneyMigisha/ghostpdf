@@ -2,7 +2,7 @@
 //! Renders are a replaceable wish list, so scrolling past a page drops it.
 
 use crate::dark;
-use crate::engine::{Bitmap, Document, Heading, Link, Rect, Selection, pixel_size};
+use crate::engine::{Bitmap, Document, Heading, Link, Rect, Selection};
 use crate::theme::Rgb;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -20,12 +20,6 @@ impl Job {
     /// Pixels per point for a page `page_width` points wide.
     fn scale(&self, page_width: f32) -> f32 {
         self.width as f32 / page_width.max(1.0)
-    }
-
-    /// The memory its bitmap will take, for a page of this size in points.
-    pub fn bytes(&self, (w, h): (f32, f32)) -> usize {
-        let (width, height, _) = pixel_size(w, h, self.scale(w));
-        width as usize * height as usize * 4
     }
 }
 
@@ -297,26 +291,6 @@ mod tests {
             }
         }
         assert_eq!(hits, [0]);
-    }
-
-    #[test]
-    fn predicts_the_size_of_a_bitmap_exactly() {
-        // A short estimate once made the page cache render the same pages for ever.
-        let file = testpdf::write("bytes", &[(504.0, 661.464)]);
-        let doc = Document::open(&file.0).unwrap();
-        let size = doc.page_size(0).unwrap();
-        for width in [120, 1593, 2124, 20_000] {
-            let job = Job {
-                page: 0,
-                width,
-                dark: None,
-            };
-            assert_eq!(
-                job.bytes(size),
-                render(&doc, job).unwrap().pixels.len(),
-                "{width}"
-            );
-        }
     }
 
     #[test]

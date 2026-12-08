@@ -201,8 +201,8 @@ pub struct Bitmap {
 }
 
 /// The size of the bitmap `render` makes for a page of `w` by `h` points, and
-/// the scale it really uses. The page cache budgets with the same numbers.
-pub fn pixel_size(w: f32, h: f32, scale: f32) -> (u32, u32, f32) {
+/// the scale it really uses.
+fn pixel_size(w: f32, h: f32, scale: f32) -> (u32, u32, f32) {
     let scale = scale.min(MAX_SIDE as f32 / w.max(h).max(1.0));
     let width = ((w * scale).round() as u32).clamp(1, MAX_SIDE);
     let height = ((h * scale).round() as u32).clamp(1, MAX_SIDE);
