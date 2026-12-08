@@ -3,6 +3,9 @@
 
 use std::ops::Range;
 
+pub const MIN_ZOOM: f64 = 0.25;
+pub const MAX_ZOOM: f64 = 5.0;
+
 pub struct Layout {
     tops: Vec<f64>,
     heights: Vec<f64>,
@@ -27,6 +30,14 @@ impl Layout {
             top += height + gap;
         }
         layout
+    }
+
+    pub fn len(&self) -> usize {
+        self.tops.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tops.is_empty()
     }
 
     pub fn total_height(&self) -> f64 {

@@ -1,7 +1,7 @@
 //! Safe wrapper around the C shim. A `Document` stays on the thread that opened
 //! it (MuPDF contexts are not shareable), which the raw pointer enforces.
 
-use std::ffi::{CString, c_char, c_float, c_int, c_uchar};
+use std::ffi::{CStr, CString, c_char, c_float, c_int, c_uchar, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::NonNull;
@@ -41,6 +41,138 @@ unsafe extern "C" {
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
+    fn gp_outline(d: *mut RawDoc, cb: OutlineCb, user: *mut c_void);
+    fn gp_links(d: *mut RawDoc, number: c_int, cb: LinkCb, user: *mut c_void);
+    fn gp_search(
+        d: *mut RawDoc,
+        number: c_int,
+        needle: *const c_char,
+        cb: RectCb,
+        user: *mut c_void,
+    );
+    fn gp_select(
+        d: *mut RawDoc,
+        number: c_int,
+        ax: c_float,
+        ay: c_float,
+        bx: c_float,
+        by: c_float,
+        rect: RectCb,
+        text: TextCb,
+        user: *mut c_void,
+    );
+}
+
+type RectCb = unsafe extern "C" fn(*mut c_void, c_float, c_float, c_float, c_float);
+type TextCb = unsafe extern "C" fn(*mut c_void, *const c_char);
+type OutlineCb = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, c_int);
+type LinkCb =
+    unsafe extern "C" fn(*mut c_void, c_float, c_float, c_float, c_float, c_int, *const c_char);
+
+/// A rectangle in points from the page's top-left corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl Rect {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heading {
+    pub depth: usize,
+    pub title: String,
+    pub page: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    Page(usize),
+    Uri(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+    pub rect: Rect,
+    pub target: Target,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Selection {
+    pub rects: Vec<Rect>,
+    pub text: String,
+}
+
+/// # Safety
+/// `text` is null or a NUL-terminated string that lives through the call.
+unsafe fn owned(text: *const c_char) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    // SAFETY: guaranteed by the caller.
+    unsafe { CStr::from_ptr(text) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+// In each callback `user` is the pointer passed to the shim function that is
+// running, which points at a live local of the named type.
+
+unsafe extern "C" fn push_heading(
+    user: *mut c_void,
+    depth: c_int,
+    title: *const c_char,
+    page: c_int,
+) {
+    // SAFETY: see above.
+    let (out, title) = unsafe { (&mut *user.cast::<Vec<Heading>>(), owned(title)) };
+    out.push(Heading {
+        depth: depth.max(0) as usize,
+        title,
+        page: usize::try_from(page).ok(),
+    });
+}
+
+unsafe extern "C" fn push_link(
+    user: *mut c_void,
+    x0: c_float,
+    y0: c_float,
+    x1: c_float,
+    y1: c_float,
+    page: c_int,
+    uri: *const c_char,
+) {
+    // SAFETY: see above.
+    let (out, uri) = unsafe { (&mut *user.cast::<Vec<Link>>(), owned(uri)) };
+    let target = usize::try_from(page).map_or(Target::Uri(uri), Target::Page);
+    out.push(Link {
+        rect: Rect { x0, y0, x1, y1 },
+        target,
+    });
+}
+
+unsafe extern "C" fn push_rect(
+    user: *mut c_void,
+    x0: c_float,
+    y0: c_float,
+    x1: c_float,
+    y1: c_float,
+) {
+    // SAFETY: see above.
+    unsafe { &mut *user.cast::<Selection>() }
+        .rects
+        .push(Rect { x0, y0, x1, y1 });
+}
+
+unsafe extern "C" fn set_text(user: *mut c_void, text: *const c_char) {
+    // SAFETY: see above.
+    unsafe { (&mut *user.cast::<Selection>()).text = owned(text) };
 }
 
 struct ErrBuf([u8; 256]);
@@ -66,6 +198,15 @@ pub struct Bitmap {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+}
+
+/// The size of the bitmap `render` makes for a page of `w` by `h` points, and
+/// the scale it really uses. The page cache budgets with the same numbers.
+pub fn pixel_size(w: f32, h: f32, scale: f32) -> (u32, u32, f32) {
+    let scale = scale.min(MAX_SIDE as f32 / w.max(h).max(1.0));
+    let width = ((w * scale).round() as u32).clamp(1, MAX_SIDE);
+    let height = ((h * scale).round() as u32).clamp(1, MAX_SIDE);
+    (width, height, scale)
 }
 
 pub struct Document {
@@ -132,9 +273,7 @@ impl Document {
             return Err("bad scale".into());
         }
         let (w, h) = self.page_size(page)?;
-        let scale = scale.min(MAX_SIDE as f32 / w.max(h).max(1.0));
-        let width = ((w * scale).round() as u32).clamp(1, MAX_SIDE);
-        let height = ((h * scale).round() as u32).clamp(1, MAX_SIDE);
+        let (width, height, scale) = pixel_size(w, h, scale);
         let mut pixels = vec![0u8; width as usize * height as usize * 4];
         let mut err = ErrBuf::new();
         // SAFETY: the buffer holds exactly width * height * 4 bytes, and `page`
@@ -160,6 +299,64 @@ impl Document {
         } else {
             Err(err.message())
         }
+    }
+}
+
+impl Document {
+    pub fn outline(&self) -> Vec<Heading> {
+        let mut out: Vec<Heading> = Vec::new();
+        // SAFETY: `out` outlives the call and matches the callback's type.
+        unsafe { gp_outline(self.raw.as_ptr(), push_heading, (&raw mut out).cast()) };
+        out
+    }
+
+    pub fn links(&self, page: usize) -> Vec<Link> {
+        let mut out: Vec<Link> = Vec::new();
+        if let Ok(number) = c_int::try_from(page) {
+            // SAFETY: as above.
+            unsafe { gp_links(self.raw.as_ptr(), number, push_link, (&raw mut out).cast()) };
+        }
+        out
+    }
+
+    /// Where `needle` occurs on a page, ignoring case.
+    pub fn search(&self, page: usize, needle: &str) -> Vec<Rect> {
+        let mut out = Selection::default();
+        if let (Ok(number), Ok(needle)) = (c_int::try_from(page), CString::new(needle)) {
+            // SAFETY: as above; `needle` is NUL-terminated.
+            unsafe {
+                gp_search(
+                    self.raw.as_ptr(),
+                    number,
+                    needle.as_ptr(),
+                    push_rect,
+                    (&raw mut out).cast(),
+                )
+            };
+        }
+        out.rects
+    }
+
+    /// The text from point `a` to point `b` of a page.
+    pub fn select(&self, page: usize, a: (f32, f32), b: (f32, f32)) -> Selection {
+        let mut out = Selection::default();
+        if let Ok(number) = c_int::try_from(page) {
+            // SAFETY: as above.
+            unsafe {
+                gp_select(
+                    self.raw.as_ptr(),
+                    number,
+                    a.0,
+                    a.1,
+                    b.0,
+                    b.1,
+                    push_rect,
+                    set_text,
+                    (&raw mut out).cast(),
+                )
+            };
+        }
+        out
     }
 }
 
@@ -195,6 +392,45 @@ mod tests {
         // The fixture fills a red square in the bottom-left corner.
         assert_eq!(at(10, 190), [0, 0, 255, 255]);
         assert_eq!(at(390, 10), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn finds_selects_and_links_text() {
+        let file = testpdf::write_rich("rich");
+        let doc = Document::open(&file.0).unwrap();
+        let hits = doc.search(0, "ghost");
+        assert_eq!(hits.len(), 1);
+        let hit = hits[0];
+        let middle = (hit.y0 + hit.y1) / 2.0;
+        let chosen = doc.select(0, (hit.x0, middle), (hit.x1, middle));
+        assert_eq!(chosen.text, "Ghost");
+        assert!(!chosen.rects.is_empty());
+        assert!(doc.search(1, "ghost").is_empty());
+        let links = doc.links(0);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].target, Target::Page(1));
+        assert_eq!(links[1].target, Target::Uri("https://example.org/".into()));
+        assert!(links[0].rect.contains(15.0, 85.0), "{:?}", links[0].rect);
+        let outline = doc.outline();
+        assert_eq!(
+            outline,
+            vec![Heading {
+                depth: 0,
+                title: "Second".into(),
+                page: Some(1)
+            }]
+        );
+    }
+
+    #[test]
+    fn html_is_laid_out_on_a4() {
+        let file = testpdf::Temp(
+            std::env::temp_dir().join(format!("ghostpdf-html-{}.html", std::process::id())),
+        );
+        std::fs::write(&file.0, "<html><body><h1>Plain page</h1></body></html>").unwrap();
+        let doc = Document::open(&file.0).unwrap();
+        assert_eq!(doc.page_size(0).unwrap(), (595.0, 842.0));
+        assert_eq!(doc.search(0, "plain").len(), 1);
     }
 
     #[test]

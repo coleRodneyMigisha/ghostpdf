@@ -7,6 +7,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MUPDF_LIB_DIR");
     let mut shim = cc::Build::new();
     shim.file("csrc/shim.c").warnings(true);
+    // fz_try uses setjmp. Locals that must survive it are marked with fz_var,
+    // which the compiler cannot see, so it still warns.
+    shim.flag_if_supported("-Wno-clobbered");
     if let Ok(dir) = std::env::var("MUPDF_INCLUDE_DIR") {
         shim.include(dir);
     }

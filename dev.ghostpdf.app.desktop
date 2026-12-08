@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ghostpdf
+GenericName=PDF Viewer
+Comment=A quiet, keyboard-first PDF viewer
+Exec=ghostpdf %F
+Icon=ghostpdf
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;text/html;application/epub+zip;
+Keywords=pdf;document;reader;

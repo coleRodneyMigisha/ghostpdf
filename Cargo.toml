@@ -5,6 +5,10 @@ edition = "2024"
 license = "AGPL-3.0-or-later"
 
 [dependencies]
+async-channel = "2.5"
+gtk4 = { version = "0.11", features = ["v4_12"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
 
 [build-dependencies]
 cc = "1.2"

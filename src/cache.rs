@@ -41,6 +41,24 @@ impl<K: PartialEq, V> Cache<K, V> {
         }
     }
 
+    /// The newest value whose key matches, without marking it used.
+    pub fn find(&self, matches: impl Fn(&K) -> bool) -> Option<&V> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| matches(&e.0))
+            .map(|e| &e.1)
+    }
+
+    pub fn contains(&self, key: &K) -> bool {
+        self.entries.iter().any(|e| &e.0 == key)
+    }
+
+    /// Takes effect at the next insert.
+    pub fn set_budget(&mut self, budget: usize) {
+        self.budget = budget;
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;

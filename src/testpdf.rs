@@ -39,6 +39,32 @@ pub fn write(name: &str, sizes: &[(f32, f32)]) -> Temp {
             draw.len()
         ));
     }
+    assemble(name, &objects)
+}
+
+/// Two pages: the first has the word "Ghost", a link to page 2 and a web link;
+/// the outline has one entry for page 2.
+pub fn write_rich(name: &str) -> Temp {
+    let draw = "BT /F1 20 Tf 40 50 Td (Ghost) Tj ET";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 5 0 R \
+         /Resources << /Font << /F1 6 0 R >> >> /Annots [ \
+         << /Type /Annot /Subtype /Link /Rect [10 10 30 20] /Dest [4 0 R /Fit] >> \
+         << /Type /Annot /Subtype /Link /Rect [40 10 60 20] \
+            /A << /S /URI /URI (https://example.org/) >> >> ] >>"
+            .to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{draw}\nendstream", draw.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Title (Second) /Parent 8 0 R /Dest [4 0 R /Fit] >>".to_string(),
+        "<< /Type /Outlines /First 7 0 R /Last 7 0 R /Count 1 >>".to_string(),
+    ];
+    assemble(name, &objects)
+}
+
+fn assemble(name: &str, objects: &[String]) -> Temp {
     let mut out = String::from("%PDF-1.7\n");
     let mut offsets = Vec::new();
     for (i, body) in objects.iter().enumerate() {

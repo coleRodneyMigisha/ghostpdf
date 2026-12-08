@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- ghostpdf icon: "pdf" as stroked paths on the ghost family square. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <radialGradient id="mist" cx="0.86" cy="0.12" r="0.85">
+      <stop offset="0" stop-color="#e8e8f0" stop-opacity="0.20"/>
+      <stop offset="0.55" stop-color="#e8e8f0" stop-opacity="0.05"/>
+      <stop offset="1" stop-color="#e8e8f0" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="4"/>
+    </filter>
+    <g id="pdf" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M17 54V100"/><circle cx="32" cy="69" r="15"/>
+      <circle cx="68" cy="69" r="15"/><path d="M83 38V84"/>
+      <path d="M111 40C101 36 99 42 99 52V84M92 56H110"/>
+    </g>
+  </defs>
+  <rect width="128" height="128" rx="28" ry="28" fill="#0b0b0f"/>
+  <rect width="128" height="128" rx="28" ry="28" fill="url(#mist)"/>
+  <use href="#pdf" stroke="#e8e8f0" stroke-opacity="0.35" stroke-width="12" filter="url(#glow)"/>
+  <use href="#pdf" stroke="#e8e8f0" stroke-opacity="0.88" stroke-width="8"/>
+</svg>
