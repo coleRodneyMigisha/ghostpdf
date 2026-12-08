@@ -8,5 +8,5 @@ Exec=ghostpdf %F
 Icon=ghostpdf
 Terminal=false
 Categories=Office;Viewer;
-MimeType=application/pdf;text/html;application/epub+zip;
+MimeType=application/pdf;application/epub+zip;
 Keywords=pdf;document;reader;

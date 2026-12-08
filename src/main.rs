@@ -1,4 +1,5 @@
 mod ui;
+mod web;
 
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
@@ -6,7 +7,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-const HELP: &str = "ghostpdf [FILE...]      open PDF (also HTML and EPUB, view only)
+const HELP: &str = "ghostpdf [FILE...]      open PDF and EPUB; HTML opens in ghostweb
   --new-window          a separate window and process
   --version, --help
 ";
@@ -64,6 +65,11 @@ fn main() -> glib::ExitCode {
         print!("{HELP}");
         return glib::ExitCode::SUCCESS;
     }
+    // HTML files go to ghostweb; nothing to do here if that was all.
+    let args = web::hand_over(args);
+    let Some(args) = args else {
+        return glib::ExitCode::SUCCESS;
+    };
     // One running ghostpdf: a second launch hands its files to the first.
     let mut flags = gio::ApplicationFlags::HANDLES_COMMAND_LINE;
     if parse(args.iter().skip(1).cloned()).new_window || std::env::var_os("GHOSTPDF_SHOT").is_some()

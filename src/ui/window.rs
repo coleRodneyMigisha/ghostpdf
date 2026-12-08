@@ -611,6 +611,10 @@ impl Win {
 
     /// Open a file in the focused pane.
     pub fn open(self: &Rc<Self>, path: &Path) {
+        let args = vec!["ghostpdf".into(), path.as_os_str().to_owned()];
+        if crate::web::is_html(path.as_os_str()) && crate::web::hand_over(args).is_none() {
+            return;
+        }
         if let Some(pane) = self.focused_pane() {
             let (win, path) = (Rc::downgrade(self), path.to_path_buf());
             let target = pane.clone();

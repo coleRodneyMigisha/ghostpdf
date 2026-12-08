@@ -24,8 +24,9 @@ ghostpdf a.pdf b.pdf       # side by side
 ```
 
 Only one ghostpdf runs: opening another file adds a pane to the right.
-`--new-window` starts a separate one. HTML and EPUB files open too, for reading
-only: there is no JavaScript and only simple styling.
+`--new-window` starts a separate one. EPUB files open too, for reading only.
+HTML files are handed to [ghostweb](https://github.com/coleRodneyMigisha/ghostweb);
+without it they show with simple styling and no JavaScript.
 
 | Key | Action |
 |---|---|
