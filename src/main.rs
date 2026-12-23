@@ -102,3 +102,81 @@ fn main() -> glib::ExitCode {
     });
     gtk.run_with_args_os(&args)
 }
+
+#[cfg(test)]
+mod mime_default {
+    use std::path::Path;
+    use std::process::Command;
+
+    fn run(home: &Path, action: &str) {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mime-default.sh");
+        let status = Command::new("sh")
+            .args([script, action])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home)
+            .env("XDG_DATA_DIRS", home)
+            .env("XDG_CONFIG_DIRS", home)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{action}: {status}");
+    }
+
+    #[test]
+    fn unset_gives_back_what_was_there() {
+        // Nothing to test where the script cannot run.
+        if !Path::new("/usr/bin/xdg-mime").exists() {
+            return;
+        }
+        let home = std::env::temp_dir().join(format!("ghostpdf-mime-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        // A dotfile link, and a spaced entry holding a list of two apps.
+        let real = home.join("dotfiles.list");
+        std::fs::write(
+            &real,
+            "[Added Associations]\napplication/pdf=x.desktop;\n\
+             [Default Applications]\napplication/pdf = a.desktop;b.desktop;\n\
+             text/plain=firefox.desktop\n",
+        )
+        .unwrap();
+        let conf = home.join(".config/mimeapps.list");
+        std::os::unix::fs::symlink(&real, &conf).unwrap();
+
+        run(&home, "set");
+        run(&home, "set");
+        // Only the undo is ours: xdg-mime picks its own mode when it writes.
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        std::fs::set_permissions(&real, private).unwrap();
+        run(&home, "unset");
+
+        assert!(conf.is_symlink(), "the link was replaced");
+        let mode = std::os::unix::fs::PermissionsExt::mode(&real.metadata().unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o600);
+        let after = std::fs::read_to_string(&real).unwrap();
+        assert!(!after.contains("ghostpdf"), "{after}");
+        assert!(after.contains("text/plain=firefox.desktop"), "{after}");
+        assert!(
+            after.contains("application/pdf=a.desktop;b.desktop;"),
+            "{after}"
+        );
+        assert!(after.contains("application/pdf=x.desktop;"), "{after}");
+
+        // A choice made after the first "set" is the one that comes back.
+        std::fs::write(&real, "").unwrap();
+        run(&home, "set");
+        std::fs::write(&real, "[Default Applications]\napplication/pdf=c.desktop\n").unwrap();
+        run(&home, "set");
+        run(&home, "unset");
+        let after = std::fs::read_to_string(&real).unwrap();
+        assert!(after.contains("application/pdf=c.desktop"), "{after}");
+
+        // With no default before, ours is simply removed.
+        std::fs::write(&real, "").unwrap();
+        run(&home, "set");
+        run(&home, "unset");
+        let after = std::fs::read_to_string(&real).unwrap();
+        assert!(!after.contains("ghostpdf"), "{after}");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+}
