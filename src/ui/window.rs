@@ -337,6 +337,10 @@ impl Win {
 
     /// Run `then` now, or after asking, if replacing this pane's file would lose edits.
     fn leaving(self: &Rc<Self>, pane: &Rc<Pane>, then: impl FnOnce() + 'static) {
+        // Anything still being typed is kept first, as when the window closes.
+        pane.keep_note();
+        pane.keep_typed();
+        pane.keep_field();
         let only = pane.doc().filter(|doc| {
             let here = self.panes.borrow();
             let again = here

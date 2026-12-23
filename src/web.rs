@@ -25,6 +25,15 @@ fn ghostweb() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// A name starting with "-" would be read as an option.
+fn as_file(name: &OsString) -> OsString {
+    if name.as_encoded_bytes().starts_with(b"-") {
+        Path::new(".").join(name).into_os_string()
+    } else {
+        name.clone()
+    }
+}
+
 /// Start ghostweb for the HTML files. Returns what is left for ghostpdf, or
 /// `None` when the HTML files were all there was to do.
 pub fn hand_over(args: Vec<OsString>) -> Option<Vec<OsString>> {
@@ -32,7 +41,10 @@ pub fn hand_over(args: Vec<OsString>) -> Option<Vec<OsString>> {
     if html.is_empty() {
         return Some(rest);
     }
-    let started = ghostweb().is_some_and(|web| Command::new(web).args(&html).spawn().is_ok());
+    let started = ghostweb().is_some_and(|web| {
+        let files = html.iter().map(as_file);
+        Command::new(web).args(files).spawn().is_ok()
+    });
     if !started {
         return Some(rest.into_iter().chain(html).collect());
     }
@@ -43,6 +55,12 @@ pub fn hand_over(args: Vec<OsString>) -> Option<Vec<OsString>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_like_an_option_is_passed_as_a_file() {
+        assert_eq!(as_file(&"--new-window.html".into()), "./--new-window.html");
+        assert_eq!(as_file(&"/a/-b.html".into()), "/a/-b.html");
+    }
 
     #[test]
     fn knows_html_by_its_name() {
