@@ -107,6 +107,20 @@ pub fn write_damaged_form(name: &str) -> Temp {
     assemble(name, &objects)
 }
 
+/// Two pages; a widget on the first has parents that lead back to itself.
+pub fn write_looped_parents(name: &str) -> Temp {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] /Annots [5 0 R] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] >>".to_string(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Parent 6 0 R /Rect [1 1 9 9] >>"
+            .to_string(),
+        "<< /Parent 5 0 R /T (b) >>".to_string(),
+    ];
+    assemble(name, &objects)
+}
+
 /// One page with the given `/Rotate`.
 pub fn write_turned(name: &str, rotate: i32) -> Temp {
     let objects = [

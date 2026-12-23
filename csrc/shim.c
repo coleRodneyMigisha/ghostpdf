@@ -369,9 +369,9 @@ static void gp_copy_marks(fz_context *ctx, pdf_graft_map *map, pdf_document *dst
     }
 }
 
-/* MuPDF walks a form's fields by recursion when pages move or a field is
- * filled: one that contains itself, or nesting without end, would overflow the
- * stack and end the program. */
+/* MuPDF walks a form's fields, up by /Parent and down by /Kids, when pages move
+ * or a field is filled. A family that loops, or nests without end, would hang it
+ * or overflow the stack and end the program. */
 static void gp_check_fields(fz_context *ctx, pdf_obj *fields, int depth);
 
 static void gp_check_field(fz_context *ctx, pdf_obj *field, int depth)
@@ -391,6 +391,50 @@ static void gp_check_fields(fz_context *ctx, pdf_obj *fields, int depth)
     int n = pdf_array_len(ctx, fields);
     for (int i = 0; i < n; i++)
         gp_check_field(ctx, pdf_array_get(ctx, fields, i), depth);
+}
+
+/* The family `widget` belongs to. `seen` saves walking a large one once for
+ * each of its widgets. */
+static void gp_check_family(fz_context *ctx, pdf_obj *widget, pdf_mark_bits *seen)
+{
+    pdf_obj *top = widget;
+    pdf_obj *up;
+    for (int i = 0; (up = pdf_dict_get(ctx, top, PDF_NAME(Parent))) != NULL; i++) {
+        if (i >= 64)
+            fz_throw(ctx, FZ_ERROR_FORMAT, "the file's form is damaged");
+        top = up;
+    }
+    if (top != widget && pdf_dict_get(ctx, widget, PDF_NAME(Kids)))
+        gp_check_field(ctx, widget, 0);
+    if (!pdf_is_indirect(ctx, top) || !seen || !pdf_mark_bits_set(ctx, seen, top))
+        gp_check_field(ctx, top, 0);
+}
+
+/* Every field the form lists, and every widget on a page, listed or not. */
+static void gp_check_form(fz_context *ctx, pdf_document *pdf)
+{
+    pdf_mark_bits *seen = pdf_new_mark_bits(ctx, pdf);
+    fz_try(ctx)
+    {
+        pdf_obj *fields = pdf_dict_getp(ctx, pdf_trailer(ctx, pdf), "Root/AcroForm/Fields");
+        int n = pdf_array_len(ctx, fields);
+        for (int i = 0; i < n; i++)
+            gp_check_family(ctx, pdf_array_get(ctx, fields, i), seen);
+        int pages = pdf_count_pages(ctx, pdf);
+        for (int p = 0; p < pages; p++) {
+            pdf_obj *annots = pdf_dict_get(ctx, pdf_lookup_page_obj(ctx, pdf, p), PDF_NAME(Annots));
+            int count = pdf_array_len(ctx, annots);
+            for (int i = 0; i < count; i++) {
+                pdf_obj *annot = pdf_array_get(ctx, annots, i);
+                if (pdf_name_eq(ctx, pdf_dict_get(ctx, annot, PDF_NAME(Subtype)), PDF_NAME(Widget)))
+                    gp_check_family(ctx, annot, seen);
+            }
+        }
+    }
+    fz_always(ctx)
+        pdf_drop_mark_bits(ctx, seen);
+    fz_catch(ctx)
+        fz_rethrow(ctx);
 }
 
 /* Copy every page of another PDF onto the end. Returns how many, or -1. */
@@ -454,8 +498,7 @@ int gp_arrange(gp_doc *d, const int *pages, const unsigned char *turns, int n, c
     fz_try(d->ctx)
     {
         pdf_document *pdf = gp_pdf(d);
-        gp_check_fields(d->ctx, pdf_dict_getp(d->ctx, pdf_trailer(d->ctx, pdf), "Root/AcroForm/Fields"),
-                        0);
+        gp_check_form(d->ctx, pdf);
         pdf_rearrange_pages(d->ctx, pdf, n, pages, PDF_CLEAN_STRUCTURE_DROP);
         for (int i = 0; i < n; i++) {
             if (!turns[i])
@@ -853,11 +896,7 @@ int gp_fill(gp_doc *d, int number, int index, const char *value, char *err, size
             w = pdf_next_widget(d->ctx, w);
         if (!w)
             fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "no such field");
-        /* From the top of the family this widget belongs to. */
-        pdf_obj *top = pdf_annot_obj(d->ctx, w);
-        for (int i = 0; i < 64 && pdf_dict_get(d->ctx, top, PDF_NAME(Parent)); i++)
-            top = pdf_dict_get(d->ctx, top, PDF_NAME(Parent));
-        gp_check_field(d->ctx, top, 0);
+        gp_check_family(d->ctx, pdf_annot_obj(d->ctx, w), NULL);
         enum pdf_widget_type type = pdf_widget_type(d->ctx, w);
         if (!value)
             pdf_toggle_widget(d->ctx, w);

@@ -858,6 +858,10 @@ mod tests {
         let why = build(&file.0, None, &filled).err();
         assert_eq!(why.as_deref(), Some("the file's form is damaged"));
         let both = Plan::unchanged(1).rotate(&[0]);
+        // Parents that go round, on a widget the form does not even list.
+        let round = testpdf::write_looped_parents("edit-parents");
+        let why = build(&round.0, None, &less).err();
+        assert_eq!(why.as_deref(), Some("the file's form is damaged"));
         let plain = testpdf::write_turned("edit-turned", i32::MAX);
         let doc = build(&plain.0, None, &both).unwrap();
         assert!(doc.arrange(&[(0, 1)]).is_ok());
