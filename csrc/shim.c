@@ -598,11 +598,19 @@ static void gp_relabel(fz_context *ctx, pdf_document *pdf, pdf_obj *old, const i
         fz_rethrow(ctx);
 }
 
+static int gp_by_value(const void *a, const void *b)
+{
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
 static void gp_rearrange(fz_context *ctx, pdf_document *pdf, const int *pages, int n)
 {
     pdf_obj *carried[GP_CARRIED] = { NULL };
     pdf_obj *form = NULL, *labels = NULL, *dests = NULL, *files = NULL, *scripts = NULL;
     pdf_mark_bits *kept = NULL, *dropped = NULL;
+    int *numbers = NULL; /* of the kept page objects, in order */
+    fz_var(numbers);
     fz_var(form);
     fz_var(labels);
     fz_var(dests);
@@ -650,15 +658,18 @@ static void gp_rearrange(fz_context *ctx, pdf_document *pdf, const int *pages, i
             }
         }
         /* Old-style named destinations: those that lead to a kept page. */
+        if (pdf_dict_len(ctx, dests) > 0) {
+            numbers = fz_malloc_array(ctx, n, int);
+            for (int p = 0; p < n; p++)
+                numbers[p] = pdf_to_num(ctx, pdf_lookup_page_obj(ctx, pdf, p));
+            qsort(numbers, n, sizeof *numbers, gp_by_value);
+        }
         for (int i = pdf_dict_len(ctx, dests) - 1; i >= 0; i--) {
             pdf_obj *to = pdf_dict_get_val(ctx, dests, i);
             if (pdf_is_dict(ctx, to))
                 to = pdf_dict_get(ctx, to, PDF_NAME(D));
-            pdf_obj *page = pdf_array_get(ctx, to, 0);
-            int stays = 0;
-            for (int p = 0; p < n && !stays; p++)
-                stays = pdf_to_num(ctx, page) == pdf_to_num(ctx, pdf_lookup_page_obj(ctx, pdf, p));
-            if (!stays)
+            int page = pdf_to_num(ctx, pdf_array_get(ctx, to, 0));
+            if (!bsearch(&page, numbers, n, sizeof *numbers, gp_by_value))
                 pdf_dict_del(ctx, dests, pdf_dict_get_key(ctx, dests, i));
         }
         if (dests)
@@ -688,6 +699,7 @@ static void gp_rearrange(fz_context *ctx, pdf_document *pdf, const int *pages, i
         pdf_drop_obj(ctx, dests);
         pdf_drop_obj(ctx, files);
         pdf_drop_obj(ctx, scripts);
+        fz_free(ctx, numbers);
         pdf_drop_mark_bits(ctx, kept);
         pdf_drop_mark_bits(ctx, dropped);
     }
