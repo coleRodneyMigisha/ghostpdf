@@ -868,6 +868,26 @@ mod tests {
     }
 
     #[test]
+    fn page_edits_keep_the_form_labels_and_attachments() {
+        let file = testpdf::write_catalogued("edit-catalogue");
+        // Page 3 to the front, page 2 removed.
+        let (plan, _) = Plan::unchanged(3).remove(&[1]).unwrap().move_to(&[1], 0);
+        let out = testpdf::temp("edit-catalogue-out");
+        save(&build(&file.0, None, &plan).unwrap(), &out.0).unwrap();
+        let saved = Document::open(&out.0).unwrap();
+        assert!(saved.has_form());
+        assert_eq!(saved.fields(1)[0].value, "stays");
+        // The objects of a saved file are compressed: read the catalogue back.
+        let has = |what| saved.has_entry(what);
+        assert!(has("Root/Lang"));
+        assert!(has("Root/Names/EmbeddedFiles"));
+        assert_eq!(saved.page_label(0), "1");
+        assert_eq!(saved.page_label(1), "i");
+        // The removed page's field and value are not kept alive by the form.
+        assert_eq!(saved.entry_len("Root/AcroForm/Fields"), 1);
+    }
+
+    #[test]
     fn a_failed_save_leaves_the_old_file() {
         let file = testpdf::write("edit-keep", &[(10.0, 10.0)]);
         let doc = Document::open(&file.0).unwrap();

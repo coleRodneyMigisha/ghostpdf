@@ -121,6 +121,32 @@ pub fn write_looped_parents(name: &str) -> Temp {
     assemble(name, &objects)
 }
 
+/// Three pages with page labels (i, ii, 1), a text field on the first and on the
+/// second, an attached file, and a language.
+pub fn write_catalogued(name: &str) -> Temp {
+    let field = |value: &str, page: usize| {
+        format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T ({value}) /V ({value}) \
+             /Rect [10 10 90 30] /P {page} 0 R /DA (/Helv 12 Tf 0 g) >>"
+        )
+    };
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Lang (en-UG) \
+         /AcroForm << /Fields [6 0 R 7 0 R] >> \
+         /PageLabels << /Nums [0 << /S /r >> 2 << /S /D >>] >> \
+         /Names << /EmbeddedFiles << /Names [(a.txt) 8 0 R] >> >> >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] /Annots [6 0 R] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] /Annots [7 0 R] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] >>".to_string(),
+        field("stays", 3),
+        field("goes", 4),
+        "<< /Type /Filespec /F (a.txt) >>".to_string(),
+    ];
+    assemble(name, &objects)
+}
+
 /// One page with the given `/Rotate`.
 pub fn write_turned(name: &str, rotate: i32) -> Temp {
     let objects = [

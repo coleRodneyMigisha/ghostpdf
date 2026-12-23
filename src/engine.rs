@@ -92,6 +92,10 @@ unsafe extern "C" {
     fn gp_turn_page(d: *mut RawDoc, number: c_int, turn: c_int) -> c_int;
     fn gp_set_rotation(d: *mut RawDoc, number: c_int, degrees: c_int);
     fn gp_has_form(d: *mut RawDoc) -> c_int;
+    #[cfg(test)]
+    fn gp_entry(d: *mut RawDoc, path: *const c_char) -> c_int;
+    #[cfg(test)]
+    fn gp_page_label(d: *mut RawDoc, number: c_int, text: TextCb, user: *mut c_void);
     fn gp_fields(d: *mut RawDoc, number: c_int, field: FieldCb, option: TextCb, user: *mut c_void);
     fn gp_fill(
         d: *mut RawDoc,
@@ -811,6 +815,34 @@ impl Document {
             )
         };
         if ok != 0 { Ok(()) } else { Err(err.message()) }
+    }
+}
+
+/// What the tests look at and the window does not.
+#[cfg(test)]
+impl Document {
+    pub fn entry_len(&self, path: &str) -> usize {
+        let path = CString::new(path).expect("path");
+        // SAFETY: `raw` is open and the string is NUL-terminated.
+        unsafe { gp_entry(self.raw.as_ptr(), path.as_ptr()) as usize }
+    }
+
+    pub fn has_entry(&self, path: &str) -> bool {
+        self.entry_len(path) > 0
+    }
+
+    pub fn page_label(&self, page: usize) -> String {
+        let mut out = Selection::default();
+        // SAFETY: `out` outlives the call and matches the callback's type.
+        unsafe {
+            gp_page_label(
+                self.raw.as_ptr(),
+                page as c_int,
+                set_text,
+                (&raw mut out).cast(),
+            )
+        };
+        out.text
     }
 }
 

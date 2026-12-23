@@ -489,6 +489,212 @@ int gp_append(gp_doc *d, const char *path, const unsigned char *data, size_t len
     return added;
 }
 
+/* pdf_rearrange_pages writes a new catalogue with little more than the pages,
+ * outline and named destinations in it. What follows puts the rest back, without
+ * anything that would keep a removed page's content in the file. */
+
+/* Entries that do not point at pages. */
+static const char *const gp_carried[] = {
+    "Metadata", "Lang", "ViewerPreferences", "PageMode", "PageLayout", "OutputIntents",
+    "Version",  "AF",   "Extensions",        "URI",
+};
+#define GP_CARRIED ((int)(sizeof gp_carried / sizeof *gp_carried))
+
+/* Drop the widgets that are on no kept page, and fields left without any. */
+static void gp_prune_fields(fz_context *ctx, pdf_obj *list, pdf_mark_bits *kept,
+                            pdf_mark_bits *dropped, int depth)
+{
+    for (int i = pdf_array_len(ctx, list) - 1; i >= 0 && depth < 64; i--) {
+        pdf_obj *field = pdf_array_get(ctx, list, i);
+        pdf_obj *kids = pdf_dict_get(ctx, field, PDF_NAME(Kids));
+        int gone = 0;
+        if (pdf_array_len(ctx, kids) > 0) {
+            gp_prune_fields(ctx, kids, kept, dropped, depth + 1);
+            gone = pdf_array_len(ctx, kids) == 0;
+        } else if (pdf_is_indirect(ctx, field)
+                   && pdf_name_eq(ctx, pdf_dict_get(ctx, field, PDF_NAME(Subtype)),
+                                  PDF_NAME(Widget))) {
+            gone = !pdf_mark_bits_set(ctx, kept, field);
+        }
+        if (gone) {
+            if (pdf_is_indirect(ctx, field))
+                pdf_mark_bits_set(ctx, dropped, field);
+            pdf_array_delete(ctx, list, i);
+        }
+    }
+}
+
+typedef struct {
+    int from;       /* the first page of a run of labels */
+    pdf_obj *label; /* and how they go */
+} gp_run;
+
+static void gp_runs(fz_context *ctx, pdf_obj *node, gp_run *runs, int *n, int most, int depth)
+{
+    pdf_obj *nums = pdf_dict_get(ctx, node, PDF_NAME(Nums));
+    int len = pdf_array_len(ctx, nums);
+    for (int i = 0; i + 1 < len && *n < most; i += 2) {
+        runs[*n].from = pdf_to_int(ctx, pdf_array_get(ctx, nums, i));
+        runs[*n].label = pdf_array_get(ctx, nums, i + 1);
+        (*n)++;
+    }
+    pdf_obj *kids = pdf_dict_get(ctx, node, PDF_NAME(Kids));
+    for (int i = 0; depth < 8 && i < pdf_array_len(ctx, kids) && *n < most; i++)
+        gp_runs(ctx, pdf_array_get(ctx, kids, i), runs, n, most, depth + 1);
+}
+
+/* Give every page the label it had: `pages[i]` is where page `i` came from. */
+static void gp_relabel(fz_context *ctx, pdf_document *pdf, pdf_obj *old, const int *pages, int n)
+{
+    enum { MOST = 4096 };
+    gp_run *runs = NULL;
+    pdf_obj *tree = NULL;
+    fz_var(runs);
+    fz_var(tree);
+    fz_try(ctx)
+    {
+        runs = fz_malloc_array(ctx, MOST, gp_run);
+        int count = 0;
+        gp_runs(ctx, old, runs, &count, MOST, 0);
+        tree = pdf_new_dict(ctx, pdf, 1);
+        pdf_obj *nums = pdf_dict_put_array(ctx, tree, PDF_NAME(Nums), 8);
+        int before = -1;
+        for (int i = 0; i < n && count > 0; i++) {
+            int run = -1;
+            for (int k = 0; k < count; k++)
+                if (runs[k].from <= pages[i] && (run < 0 || runs[k].from > runs[run].from))
+                    run = k;
+            int carries_on = i > 0 && run == before && pages[i] == pages[i - 1] + 1;
+            before = run;
+            if (carries_on)
+                continue;
+            pdf_obj *label = pdf_new_dict(ctx, pdf, 3);
+            pdf_array_push_int(ctx, nums, i);
+            pdf_array_push_drop(ctx, nums, label);
+            if (run < 0)
+                continue;
+            pdf_obj *was = runs[run].label;
+            pdf_obj *style = pdf_dict_get(ctx, was, PDF_NAME(S));
+            pdf_obj *prefix = pdf_dict_get(ctx, was, PDF_NAME(P));
+            if (prefix)
+                pdf_dict_put(ctx, label, PDF_NAME(P), prefix);
+            if (style) {
+                int first = pdf_dict_get_int(ctx, was, PDF_NAME(St));
+                pdf_dict_put(ctx, label, PDF_NAME(S), style);
+                pdf_dict_put_int(ctx, label, PDF_NAME(St),
+                                 (int64_t)(first > 0 ? first : 1) + pages[i] - runs[run].from);
+            }
+        }
+        if (count > 0)
+            pdf_dict_puts(ctx, pdf_dict_get(ctx, pdf_trailer(ctx, pdf), PDF_NAME(Root)),
+                          "PageLabels", tree);
+    }
+    fz_always(ctx)
+    {
+        fz_free(ctx, runs);
+        pdf_drop_obj(ctx, tree);
+    }
+    fz_catch(ctx)
+        fz_rethrow(ctx);
+}
+
+static void gp_rearrange(fz_context *ctx, pdf_document *pdf, const int *pages, int n)
+{
+    pdf_obj *carried[GP_CARRIED] = { NULL };
+    pdf_obj *form = NULL, *labels = NULL, *dests = NULL, *files = NULL, *scripts = NULL;
+    pdf_mark_bits *kept = NULL, *dropped = NULL;
+    fz_var(form);
+    fz_var(labels);
+    fz_var(dests);
+    fz_var(files);
+    fz_var(scripts);
+    fz_var(kept);
+    fz_var(dropped);
+    fz_try(ctx)
+    {
+        pdf_obj *root = pdf_dict_get(ctx, pdf_trailer(ctx, pdf), PDF_NAME(Root));
+        for (int i = 0; i < GP_CARRIED; i++)
+            carried[i] = pdf_keep_obj(ctx, pdf_dict_gets(ctx, root, gp_carried[i]));
+        form = pdf_keep_obj(ctx, pdf_dict_get(ctx, root, PDF_NAME(AcroForm)));
+        labels = pdf_keep_obj(ctx, pdf_dict_gets(ctx, root, "PageLabels"));
+        dests = pdf_keep_obj(ctx, pdf_dict_get(ctx, root, PDF_NAME(Dests)));
+        files = pdf_keep_obj(ctx, pdf_dict_getp(ctx, root, "Names/EmbeddedFiles"));
+        scripts = pdf_keep_obj(ctx, pdf_dict_getp(ctx, root, "Names/JavaScript"));
+
+        pdf_rearrange_pages(ctx, pdf, n, pages, PDF_CLEAN_STRUCTURE_DROP);
+
+        root = pdf_dict_get(ctx, pdf_trailer(ctx, pdf), PDF_NAME(Root));
+        for (int i = 0; i < GP_CARRIED; i++)
+            if (carried[i])
+                pdf_dict_puts(ctx, root, gp_carried[i], carried[i]);
+        if (files || scripts) {
+            pdf_obj *names = pdf_dict_get(ctx, root, PDF_NAME(Names));
+            if (!names)
+                names = pdf_dict_put_dict(ctx, root, PDF_NAME(Names), 2);
+            if (files)
+                pdf_dict_puts(ctx, names, "EmbeddedFiles", files);
+            if (scripts)
+                pdf_dict_puts(ctx, names, "JavaScript", scripts);
+        }
+
+        kept = pdf_new_mark_bits(ctx, pdf);
+        dropped = pdf_new_mark_bits(ctx, pdf);
+        for (int p = 0; p < n; p++) {
+            pdf_obj *page = pdf_lookup_page_obj(ctx, pdf, p);
+            pdf_mark_bits_set(ctx, kept, page);
+            pdf_obj *annots = pdf_dict_get(ctx, page, PDF_NAME(Annots));
+            for (int i = 0; i < pdf_array_len(ctx, annots); i++) {
+                pdf_obj *annot = pdf_array_get(ctx, annots, i);
+                if (pdf_is_indirect(ctx, annot))
+                    pdf_mark_bits_set(ctx, kept, annot);
+            }
+        }
+        /* Old-style named destinations: those that lead to a kept page. */
+        for (int i = pdf_dict_len(ctx, dests) - 1; i >= 0; i--) {
+            pdf_obj *to = pdf_dict_get_val(ctx, dests, i);
+            if (pdf_is_dict(ctx, to))
+                to = pdf_dict_get(ctx, to, PDF_NAME(D));
+            pdf_obj *page = pdf_array_get(ctx, to, 0);
+            int stays = 0;
+            for (int p = 0; p < n && !stays; p++)
+                stays = pdf_to_num(ctx, page) == pdf_to_num(ctx, pdf_lookup_page_obj(ctx, pdf, p));
+            if (!stays)
+                pdf_dict_del(ctx, dests, pdf_dict_get_key(ctx, dests, i));
+        }
+        if (dests)
+            pdf_dict_put(ctx, root, PDF_NAME(Dests), dests);
+        if (form) {
+            pdf_obj *fields = pdf_dict_get(ctx, form, PDF_NAME(Fields));
+            gp_prune_fields(ctx, fields, kept, dropped, 0);
+            pdf_obj *order = pdf_dict_gets(ctx, form, "CO");
+            for (int i = pdf_array_len(ctx, order) - 1; i >= 0; i--) {
+                pdf_obj *field = pdf_array_get(ctx, order, i);
+                if (pdf_is_indirect(ctx, field) && pdf_mark_bits_set(ctx, dropped, field))
+                    pdf_array_delete(ctx, order, i);
+            }
+            /* An XFA form describes pages that may be gone, with their values. */
+            pdf_dict_dels(ctx, form, "XFA");
+            pdf_dict_put(ctx, root, PDF_NAME(AcroForm), form);
+        }
+        if (labels)
+            gp_relabel(ctx, pdf, labels, pages, n);
+    }
+    fz_always(ctx)
+    {
+        for (int i = 0; i < GP_CARRIED; i++)
+            pdf_drop_obj(ctx, carried[i]);
+        pdf_drop_obj(ctx, form);
+        pdf_drop_obj(ctx, labels);
+        pdf_drop_obj(ctx, dests);
+        pdf_drop_obj(ctx, files);
+        pdf_drop_obj(ctx, scripts);
+        pdf_drop_mark_bits(ctx, kept);
+        pdf_drop_mark_bits(ctx, dropped);
+    }
+    fz_catch(ctx)
+        fz_rethrow(ctx);
+}
+
 /* Keep only the listed pages, in that order, each turned by `turns` quarters. */
 int gp_arrange(gp_doc *d, const int *pages, const unsigned char *turns, int n, char *err,
                size_t errlen)
@@ -499,7 +705,7 @@ int gp_arrange(gp_doc *d, const int *pages, const unsigned char *turns, int n, c
     {
         pdf_document *pdf = gp_pdf(d);
         gp_check_form(d->ctx, pdf);
-        pdf_rearrange_pages(d->ctx, pdf, n, pages, PDF_CLEAN_STRUCTURE_DROP);
+        gp_rearrange(d->ctx, pdf, pages, n);
         for (int i = 0; i < n; i++) {
             if (!turns[i])
                 continue;
@@ -818,6 +1024,33 @@ void gp_set_rotation(gp_doc *d, int number, int degrees)
 
 typedef void (*gp_field_cb)(void *user, int kind, float x0, float y0, float x1, float y1,
                             const char *value, int locked);
+
+/* The length of the array at `path` from the trailer, 1 for anything else that
+ * is there, and 0 for nothing. */
+int gp_entry(gp_doc *d, const char *path)
+{
+    int n = 0;
+    fz_var(n);
+    fz_try(d->ctx)
+    {
+        pdf_document *pdf = gp_pdf(d);
+        pdf_obj *obj = pdf_dict_getp(d->ctx, pdf_trailer(d->ctx, pdf), path);
+        n = pdf_is_array(d->ctx, obj) ? pdf_array_len(d->ctx, obj) : obj != NULL;
+    }
+    fz_catch(d->ctx) n = 0;
+    return n;
+}
+
+void gp_page_label(gp_doc *d, int number, gp_text_cb text, void *user)
+{
+    char label[64];
+    fz_try(d->ctx)
+    {
+        pdf_page_label(d->ctx, gp_pdf(d), number, label, sizeof label);
+        text(user, label);
+    }
+    fz_catch(d->ctx) {}
+}
 
 int gp_has_form(gp_doc *d)
 {
