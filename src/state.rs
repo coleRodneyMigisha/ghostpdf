@@ -61,6 +61,11 @@ impl State {
         self.zoom = self
             .zoom
             .clamp(crate::layout::MIN_ZOOM, crate::layout::MAX_ZOOM);
+        for p in &mut self.positions {
+            if !p.fraction.is_finite() {
+                p.fraction = 0.0;
+            }
+        }
         self
     }
 
@@ -93,7 +98,8 @@ fn file() -> Option<PathBuf> {
 
 pub fn load() -> State {
     file()
-        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|f| crate::config::read_small(&f, 4 << 20).ok())
+        .and_then(|b| String::from_utf8(b).ok())
         .map_or_else(State::default, |t| State::parse(&t))
 }
 
@@ -133,5 +139,7 @@ mod tests {
         let s = State::parse("zoom = 900.0\npanel_width = 1\nunknown = 2");
         assert_eq!((s.zoom, s.panel_width), (crate::layout::MAX_ZOOM, 160));
         assert_eq!(State::parse("not toml [").zoom, 1.0);
+        let lost = State::parse("[[positions]]\npath = \"/a\"\npage = 1\nfraction = nan");
+        assert_eq!(lost.position(Path::new("/a")), Some((1, 0.0)));
     }
 }

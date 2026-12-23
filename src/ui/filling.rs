@@ -65,11 +65,9 @@ pub struct Filling {
 }
 
 fn picture(png: &[u8]) -> Result<cairo::ImageSurface, String> {
+    ghostpdf::signature::check(png)?;
     let texture = gdk::Texture::from_bytes(&glib::Bytes::from(png)).map_err(|e| e.to_string())?;
     let (w, h) = (texture.width(), texture.height());
-    if i64::from(w) * i64::from(h) > 16_000_000 {
-        return Err("the picture is too large".into());
-    }
     let mut data = vec![0u8; w as usize * h as usize * 4];
     texture.download(&mut data, w as usize * 4);
     cairo::ImageSurface::create_for_data(data, cairo::Format::ARgb32, w, h, w * 4)
@@ -858,9 +856,9 @@ impl Pane {
             else {
                 return;
             };
-            match std::fs::read(&path) {
+            match ghostpdf::signature::read(&path) {
                 Ok(png) => pane.keep_signature(png),
-                Err(e) => pane.message(&e.to_string()),
+                Err(why) => pane.message(&why),
             }
         });
     }

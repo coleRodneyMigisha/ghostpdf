@@ -90,13 +90,33 @@ pub fn xdg_dir(var: &str, fallback: &str) -> Option<PathBuf> {
     set(var).or_else(|| set("HOME").map(|h| h.join(fallback)))
 }
 
+/// The bytes of a settings or data file. Refuses a pipe or device, which would
+/// wait for ever or never end, and anything over `limit`.
+pub fn read_small(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not an ordinary file"));
+    }
+    if meta.len() > limit {
+        return Err(Error::new(ErrorKind::InvalidInput, "the file is too large"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// The settings, and what was wrong with the file if anything was.
 pub fn load() -> (Config, Option<String>) {
     let Some(path) = xdg_dir("XDG_CONFIG_HOME", ".config").map(|d| d.join("ghostpdf/config.toml"))
     else {
         return (Config::default(), None);
     };
-    match std::fs::read_to_string(&path) {
+    let text = read_small(&path, 256 << 10)
+        .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other));
+    match text {
         Ok(text) => match Config::parse(&text) {
             Ok(cfg) => (cfg, None),
             Err(e) => (
@@ -140,6 +160,20 @@ mod tests {
                 d.cache_mb
             )
         );
+    }
+
+    #[test]
+    fn a_pipe_a_device_or_a_huge_file_is_not_read() {
+        let pipe = std::env::temp_dir().join(format!("ghostpdf-pipe-{}", std::process::id()));
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.is_ok_and(|s| s.success()));
+        assert!(read_small(&pipe, 100).is_err());
+        std::fs::remove_file(&pipe).unwrap();
+        assert!(read_small(Path::new("/dev/zero"), 100).is_err());
+        std::fs::write(&pipe, [0; 101]).unwrap();
+        assert!(read_small(&pipe, 100).is_err());
+        assert_eq!(read_small(&pipe, 101).unwrap().len(), 101);
+        std::fs::remove_file(&pipe).unwrap();
     }
 
     #[test]

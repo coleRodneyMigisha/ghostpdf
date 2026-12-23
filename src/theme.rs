@@ -145,8 +145,7 @@ impl Theme {
 }
 
 fn read_small(path: &Path) -> Option<String> {
-    let small = std::fs::metadata(path).ok()?.len() <= 256 * 1024;
-    small.then(|| std::fs::read_to_string(path).ok()).flatten()
+    String::from_utf8(crate::config::read_small(path, 256 * 1024).ok()?).ok()
 }
 
 /// The theme named by `wanted`, or by Ghostty's own config in `ghostty_dir`.
