@@ -451,6 +451,12 @@ fn stamp_of(meta: &std::fs::Metadata) -> Stamp {
 /// leaves the old file whole.
 pub fn save(doc: &Document, path: &Path) -> Result<(), String> {
     let name = path.file_name().ok_or("not a file name")?.to_string_lossy();
+    // A name may be 255 bytes at most, this one too.
+    let mut keep = name.len().min(200);
+    while !name.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    let name = &name[..keep];
     let part = path.with_file_name(format!(".{name}.ghostpdf-{}", std::process::id()));
     let io = |e: io::Error| e.to_string();
     let result = doc.save(&part).and_then(|()| {
@@ -827,6 +833,16 @@ mod tests {
         let (swapped, _) = Plan::unchanged(2).move_to(&[1], 0);
         let doc = build(&file.0, None, &swapped).unwrap();
         assert_eq!(doc.outline()[0].page, Some(0));
+    }
+
+    #[test]
+    fn a_file_with_a_very_long_name_can_be_saved() {
+        let file = testpdf::write("edit-long", &[(10.0, 10.0)]);
+        // 251 bytes of two-byte letters.
+        let long = testpdf::Temp(file.0.with_file_name(format!("{}.pdf", "é".repeat(123))));
+        std::fs::copy(&file.0, &long.0).unwrap();
+        save(&Document::open(&long.0).unwrap(), &long.0).unwrap();
+        assert!(Document::open(&long.0).is_ok());
     }
 
     #[test]
