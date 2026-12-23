@@ -940,6 +940,25 @@ int gp_add_mark(gp_doc *d, int number, int kind, const float *rgb, const float *
     return ok;
 }
 
+/* A removed mark's text leaves the file only if nothing points at it any more:
+ * its popup goes too, and replies to it stand on their own. */
+static void gp_remove_mark(fz_context *ctx, pdf_page *page, pdf_annot *a)
+{
+    int gone = pdf_to_num(ctx, pdf_annot_obj(ctx, a));
+    pdf_delete_annot(ctx, page, a);
+    pdf_obj *annots = pdf_dict_get(ctx, page->obj, PDF_NAME(Annots));
+    for (int i = pdf_array_len(ctx, annots) - 1; i >= 0 && gone; i--) {
+        pdf_obj *other = pdf_array_get(ctx, annots, i);
+        if (pdf_to_num(ctx, pdf_dict_get(ctx, other, PDF_NAME(Parent))) == gone
+            && pdf_name_eq(ctx, pdf_dict_get(ctx, other, PDF_NAME(Subtype)), PDF_NAME(Popup))) {
+            pdf_array_delete(ctx, annots, i);
+        } else if (pdf_to_num(ctx, pdf_dict_get(ctx, other, PDF_NAME(IRT))) == gone) {
+            pdf_dict_del(ctx, other, PDF_NAME(IRT));
+            pdf_dict_dels(ctx, other, "RT");
+        }
+    }
+}
+
 /* `what`: 0 remove, 1 recolour, 2 replace the text, 3 move to the box in `data`,
  * 4 set the type size to data[0]. */
 int gp_change_mark(gp_doc *d, int number, int index, int what, const float *rgb,
@@ -959,7 +978,7 @@ int gp_change_mark(gp_doc *d, int number, int index, int what, const float *rgb,
         if (!a)
             fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "no such mark");
         if (what == 0) {
-            pdf_delete_annot(d->ctx, page, a);
+            gp_remove_mark(d->ctx, page, a);
         } else if (what == 3) {
             /* The picture or text scales with the box; do not redraw it. */
             fz_rect o = fz_bound_page(d->ctx, &page->super);

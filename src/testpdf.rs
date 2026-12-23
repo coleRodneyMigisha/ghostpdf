@@ -147,6 +147,22 @@ pub fn write_catalogued(name: &str) -> Temp {
     assemble(name, &objects)
 }
 
+/// One page with a note that has a popup and a reply, as other editors write them.
+pub fn write_note_thread(name: &str) -> Temp {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] /Annots [4 0 R 5 0 R 6 0 R] >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Text /Rect [1 1 20 20] /Contents (private) /Popup 5 0 R >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Popup /Rect [1 1 9 9] /Parent 4 0 R >>".to_string(),
+        "<< /Type /Annot /Subtype /Text /Rect [30 1 50 20] /Contents (reply) /IRT 4 0 R >>"
+            .to_string(),
+    ];
+    assemble(name, &objects)
+}
+
 /// One page with the given `/Rotate`.
 pub fn write_turned(name: &str, rotate: i32) -> Temp {
     let objects = [

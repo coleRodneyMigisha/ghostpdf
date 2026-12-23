@@ -888,6 +888,22 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_note_is_gone_from_the_file() {
+        let file = testpdf::write_note_thread("edit-thread");
+        let less = Plan::unchanged(1)
+            .alter(0, Origin::File(0), Change::Remove)
+            .unwrap();
+        let out = testpdf::temp("edit-thread-out");
+        save(&build(&file.0, None, &less).unwrap(), &out.0).unwrap();
+        let saved = Document::open(&out.0).unwrap();
+        let seen = saved.marks(0);
+        assert_eq!((seen.len(), seen[0].text.as_str()), (1, "reply"));
+        // Object 4 was the note: nothing is left to keep it.
+        let bytes = std::fs::read(&out.0).unwrap();
+        assert!(!bytes.windows(9).any(|w| w == b"(private)"));
+    }
+
+    #[test]
     fn a_failed_save_leaves_the_old_file() {
         let file = testpdf::write("edit-keep", &[(10.0, 10.0)]);
         let doc = Document::open(&file.0).unwrap();
