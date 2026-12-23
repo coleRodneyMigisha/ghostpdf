@@ -846,6 +846,24 @@ mod tests {
     }
 
     #[test]
+    fn damaged_forms_and_rotations_are_survived() {
+        // A field that is its own child, and a turn at the end of the integers.
+        let file = testpdf::write_damaged_form("edit-cycle");
+        let less = Plan::unchanged(2).remove(&[1]).unwrap();
+        let why = build(&file.0, None, &less).err();
+        assert_eq!(why.as_deref(), Some("the file's form is damaged"));
+        let filled = Plan::unchanged(2)
+            .fill(0, 0, Fill::Value("x".into()))
+            .unwrap();
+        let why = build(&file.0, None, &filled).err();
+        assert_eq!(why.as_deref(), Some("the file's form is damaged"));
+        let both = Plan::unchanged(1).rotate(&[0]);
+        let plain = testpdf::write_turned("edit-turned", i32::MAX);
+        let doc = build(&plain.0, None, &both).unwrap();
+        assert!(doc.arrange(&[(0, 1)]).is_ok());
+    }
+
+    #[test]
     fn a_failed_save_leaves_the_old_file() {
         let file = testpdf::write("edit-keep", &[(10.0, 10.0)]);
         let doc = Document::open(&file.0).unwrap();

@@ -94,6 +94,29 @@ pub fn write_form(name: &str) -> Temp {
     assemble(name, &objects)
 }
 
+/// Two pages and a form whose one field lists itself as its child.
+pub fn write_damaged_form(name: &str) -> Temp {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] /Annots [5 0 R] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] >>".to_string(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Kids [5 0 R] /Rect [1 1 9 9] >>"
+            .to_string(),
+    ];
+    assemble(name, &objects)
+}
+
+/// One page with the given `/Rotate`.
+pub fn write_turned(name: &str, rotate: i32) -> Temp {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] /Rotate {rotate} >>"),
+    ];
+    assemble(name, &objects)
+}
+
 /// An 8 x 4 PNG: the left half opaque black, the right half transparent.
 pub fn half_black_png() -> Vec<u8> {
     fn crc(data: &[u8]) -> u32 {
