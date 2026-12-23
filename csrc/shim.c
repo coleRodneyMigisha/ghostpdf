@@ -31,8 +31,10 @@ void gp_close(gp_doc *d)
     free(d);
 }
 
-/* `store` caps MuPDF's cache of decoded images and fonts, in bytes. */
-gp_doc *gp_open(const char *path, size_t store, char *err, size_t errlen)
+/* `store` caps MuPDF's cache of decoded images and fonts, in bytes. With `data`,
+ * the PDF is read from a copy of those bytes and `path` is not touched. */
+gp_doc *gp_open(const char *path, const unsigned char *data, size_t len, size_t store, char *err,
+                size_t errlen)
 {
     gp_doc *d = calloc(1, sizeof *d);
     if (!d || !(d->ctx = fz_new_context(NULL, NULL, store))) {
@@ -42,14 +44,22 @@ gp_doc *gp_open(const char *path, size_t store, char *err, size_t errlen)
     }
     fz_set_warning_callback(d->ctx, gp_quiet, NULL);
     fz_set_error_callback(d->ctx, gp_quiet, NULL);
+    fz_buffer *buffer = NULL;
+    fz_var(buffer);
     fz_try(d->ctx)
     {
         fz_register_document_handlers(d->ctx);
-        d->doc = fz_open_document(d->ctx, path);
+        if (data) {
+            buffer = fz_new_buffer_from_copied_data(d->ctx, data, len);
+            d->doc = fz_open_document_with_buffer(d->ctx, "application/pdf", buffer);
+        } else {
+            d->doc = fz_open_document(d->ctx, path);
+        }
         /* HTML and e-books have no pages of their own: lay them out on A4. */
         if (fz_is_document_reflowable(d->ctx, d->doc))
             fz_layout_document(d->ctx, d->doc, 595, 842, 11);
     }
+    fz_always(d->ctx) fz_drop_buffer(d->ctx, buffer);
     fz_catch(d->ctx)
     {
         gp_error(err, errlen, fz_caught_message(d->ctx));
@@ -321,7 +331,8 @@ static void gp_copy_marks(fz_context *ctx, pdf_graft_map *map, pdf_document *dst
 }
 
 /* Copy every page of another PDF onto the end. Returns how many, or -1. */
-int gp_append(gp_doc *d, const char *path, char *err, size_t errlen)
+int gp_append(gp_doc *d, const char *path, const unsigned char *data, size_t len, char *err,
+              size_t errlen)
 {
     pdf_document *other = NULL;
     pdf_graft_map *map = NULL;
@@ -329,10 +340,20 @@ int gp_append(gp_doc *d, const char *path, char *err, size_t errlen)
     fz_var(other);
     fz_var(map);
     fz_var(added);
+    fz_buffer *buffer = NULL;
+    fz_stream *stream = NULL;
+    fz_var(buffer);
+    fz_var(stream);
     fz_try(d->ctx)
     {
         pdf_document *pdf = gp_pdf(d);
-        other = pdf_open_document(d->ctx, path);
+        if (data) {
+            buffer = fz_new_buffer_from_copied_data(d->ctx, data, len);
+            stream = fz_open_buffer(d->ctx, buffer);
+            other = pdf_open_document_with_stream(d->ctx, stream);
+        } else {
+            other = pdf_open_document(d->ctx, path);
+        }
         if (pdf_needs_password(d->ctx, other))
             fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "the file to merge is password-protected");
         /* Form fields cannot move between files: keep what they show. */
@@ -349,6 +370,8 @@ int gp_append(gp_doc *d, const char *path, char *err, size_t errlen)
     {
         pdf_drop_graft_map(d->ctx, map);
         pdf_drop_document(d->ctx, other);
+        fz_drop_stream(d->ctx, stream);
+        fz_drop_buffer(d->ctx, buffer);
     }
     fz_catch(d->ctx)
     {

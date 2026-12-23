@@ -3,7 +3,9 @@
 
 use crate::engine::Document;
 use crate::marks::{Change, Fill, Mark, Shape};
-use std::io;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -310,9 +312,81 @@ impl History {
     }
 }
 
+/// Above this a file is not copied into memory, but read again for each edit.
+const KEEP_LIMIT: u64 = 512 << 20;
+
+/// The files the edits start from, as they were when first taken. Another
+/// program replacing, rewriting or deleting one afterwards cannot change what
+/// the plan's page numbers point at, or stop the edited copy being saved.
+#[derive(Default)]
+pub struct Sources(HashMap<PathBuf, Source>);
+
+struct Source {
+    file: File,
+    stamp: Stamp,
+    bytes: Option<Vec<u8>>,
+}
+
+impl Sources {
+    /// Keep hold of the file that is at `path` now. Nothing is read yet.
+    pub fn hold(&mut self, path: &Path) {
+        // Opening a pipe would wait for a writer.
+        if self.0.contains_key(path) || !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        if let (Ok(file), Some(stamp)) = (File::open(path), stamp(path)) {
+            let source = Source {
+                file,
+                stamp,
+                bytes: None,
+            };
+            self.0.insert(path.to_path_buf(), source);
+        }
+    }
+
+    /// The held file's contents, or `None` if it is to be read from `path`.
+    fn bytes(&mut self, path: &Path) -> Result<Option<&[u8]>, String> {
+        self.hold(path);
+        let Some(source) = self.0.get_mut(path) else {
+            return Ok(None);
+        };
+        if source.bytes.is_none() {
+            let changed = || format!("{} changed on disk", path.display());
+            if source.stamp.length > KEEP_LIMIT {
+                return match stamp(path) == Some(source.stamp) {
+                    true => Ok(None),
+                    false => Err(changed()),
+                };
+            }
+            let mut bytes = Vec::new();
+            let file = &mut source.file;
+            file.rewind()
+                .and_then(|()| file.take(KEEP_LIMIT).read_to_end(&mut bytes))
+                .map_err(|e| e.to_string())?;
+            // Rewritten where it lies, rather than replaced.
+            let meta = source.file.metadata().map_err(|e| e.to_string())?;
+            if stamp_of(&meta) != source.stamp {
+                return Err(changed());
+            }
+            source.bytes = Some(bytes);
+        }
+        Ok(source.bytes.as_deref())
+    }
+}
+
 /// Open `original` and apply `plan` to the copy in memory.
 pub fn build(original: &Path, password: Option<&str>, plan: &Plan) -> Result<Document, String> {
-    let doc = Document::open(original)?;
+    build_from(&mut Sources::default(), original, password, plan)
+}
+
+/// `build`, starting from the files as `sources` first saw them.
+pub fn build_from(
+    sources: &mut Sources,
+    original: &Path,
+    password: Option<&str>,
+    plan: &Plan,
+) -> Result<Document, String> {
+    let doc = Document::open_from(original, sources.bytes(original)?)?;
     if doc.needs_password() && !password.is_some_and(|p| doc.authenticate(p)) {
         return Err("the file needs its password".into());
     }
@@ -321,7 +395,7 @@ pub fn build(original: &Path, password: Option<&str>, plan: &Plan) -> Result<Doc
     let mut total = doc.page_count()?;
     for (path, count) in &plan.merged {
         starts.push(total);
-        let added = doc.append(path)?;
+        let added = doc.append_from(path, sources.bytes(path)?)?;
         if added != *count {
             return Err(format!("{} changed since it was merged", path.display()));
         }
@@ -363,11 +437,14 @@ pub struct Stamp {
 }
 
 pub fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some(Stamp {
+    Some(stamp_of(&std::fs::metadata(path).ok()?))
+}
+
+fn stamp_of(meta: &std::fs::Metadata) -> Stamp {
+    Stamp {
         modified: meta.modified().ok(),
         length: meta.len(),
-    })
+    }
 }
 
 /// Write the document beside `path` and then move it into place, so a failure

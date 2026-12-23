@@ -19,7 +19,14 @@ struct RawDoc {
 }
 
 unsafe extern "C" {
-    fn gp_open(path: *const c_char, store: usize, err: *mut c_char, errlen: usize) -> *mut RawDoc;
+    fn gp_open(
+        path: *const c_char,
+        data: *const c_uchar,
+        len: usize,
+        store: usize,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> *mut RawDoc;
     fn gp_close(d: *mut RawDoc);
     fn gp_needs_password(d: *mut RawDoc) -> c_int;
     fn gp_authenticate(d: *mut RawDoc, password: *const c_char) -> c_int;
@@ -42,7 +49,14 @@ unsafe extern "C" {
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
-    fn gp_append(d: *mut RawDoc, path: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
+    fn gp_append(
+        d: *mut RawDoc,
+        path: *const c_char,
+        data: *const c_uchar,
+        len: usize,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
     fn gp_arrange(
         d: *mut RawDoc,
         pages: *const c_int,
@@ -395,10 +409,17 @@ pub struct Document {
 
 impl Document {
     pub fn open(path: &Path) -> Result<Document, String> {
-        let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| "bad path".to_string())?;
+        Document::open_from(path, None)
+    }
+
+    /// Open the PDF held in `bytes`, if given, in place of the one at `path`.
+    pub fn open_from(path: &Path, bytes: Option<&[u8]>) -> Result<Document, String> {
+        let path = c_path(path)?;
+        let (data, len) = bytes.map_or((std::ptr::null(), 0), |b| (b.as_ptr(), b.len()));
         let mut err = ErrBuf::new();
-        // SAFETY: both pointers are valid for the call; the shim returns null on failure.
-        let raw = unsafe { gp_open(path.as_ptr(), STORE_BYTES, err.ptr(), err.len()) };
+        // SAFETY: the pointers are valid for the call, `data` is null or `len`
+        // bytes long; the shim returns null on failure.
+        let raw = unsafe { gp_open(path.as_ptr(), data, len, STORE_BYTES, err.ptr(), err.len()) };
         NonNull::new(raw)
             .map(|raw| Document { raw })
             .ok_or_else(|| err.message())
@@ -719,10 +740,26 @@ fn c_path(path: &Path) -> Result<CString, String> {
 impl Document {
     /// Add every page of another PDF to the end. Returns how many.
     pub fn append(&self, path: &Path) -> Result<usize, String> {
+        self.append_from(path, None)
+    }
+
+    /// `append`, reading `bytes` in place of the file if given.
+    pub fn append_from(&self, path: &Path, bytes: Option<&[u8]>) -> Result<usize, String> {
         let path = c_path(path)?;
+        let (data, len) = bytes.map_or((std::ptr::null(), 0), |b| (b.as_ptr(), b.len()));
         let mut err = ErrBuf::new();
-        // SAFETY: valid NUL-terminated path and error buffer.
-        let n = unsafe { gp_append(self.raw.as_ptr(), path.as_ptr(), err.ptr(), err.len()) };
+        // SAFETY: valid NUL-terminated path and error buffer; `data` is null or
+        // `len` bytes long.
+        let n = unsafe {
+            gp_append(
+                self.raw.as_ptr(),
+                path.as_ptr(),
+                data,
+                len,
+                err.ptr(),
+                err.len(),
+            )
+        };
         usize::try_from(n).map_err(|_| err.message())
     }
 

@@ -139,6 +139,9 @@ struct Search {
 fn run(path: PathBuf, requests: &mpsc::Receiver<Request>, replies: &async_channel::Sender<Reply>) {
     let send = |r| replies.send_blocking(r).is_ok();
     let mut password = None;
+    // Edits start from the file as it was opened, whatever happens to it since.
+    let mut sources = edit::Sources::default();
+    sources.hold(&path);
     let mut doc = match Document::open(&path) {
         Ok(doc) => doc,
         Err(e) => {
@@ -234,23 +237,30 @@ fn run(path: PathBuf, requests: &mpsc::Receiver<Request>, replies: &async_channe
                         .flat_map(|p| doc.marks(p).into_iter().map(move |m| (p, m)));
                     send(Reply::AllMarks(all.take(5000).collect()))
                 }
-                Request::Edit(plan) => match edit::build(&path, password.as_deref(), &plan) {
-                    Ok(edited) => {
-                        doc = edited;
-                        count = plan.pages.len();
-                        wanted.clear();
-                        search = None;
-                        send(opened(&doc, count))
+                Request::Edit(plan) => {
+                    match edit::build_from(&mut sources, &path, password.as_deref(), &plan) {
+                        Ok(edited) => {
+                            doc = edited;
+                            count = plan.pages.len();
+                            wanted.clear();
+                            search = None;
+                            send(opened(&doc, count))
+                        }
+                        Err(e) => send(Reply::EditFailed(e)),
                     }
-                    Err(e) => send(Reply::EditFailed(e)),
-                },
+                }
                 Request::Save { plan, to, expect } => {
                     let result = if expect.is_some() && edit::stamp(&to) != expect {
                         Err("the file changed on disk; use Ctrl+Shift+S to save elsewhere".into())
                     } else {
-                        edit::build(&path, password.as_deref(), &plan)
+                        edit::build_from(&mut sources, &path, password.as_deref(), &plan)
                             .and_then(|d| edit::save(&d, &to))
                     };
+                    // The saved file is now what further edits start from.
+                    if result.is_ok() && to == path {
+                        sources = edit::Sources::default();
+                        sources.hold(&path);
+                    }
                     let pages = plan.pages.len();
                     send(Reply::Saved { to, pages, result })
                 }
@@ -390,6 +400,39 @@ mod tests {
         });
         assert!(matches!(next(&rx), Reply::Saved { result: Err(_), .. }));
         assert_eq!(std::fs::read(&file.0).unwrap(), b"someone else was here");
+    }
+
+    #[test]
+    fn saving_elsewhere_keeps_your_version_when_the_file_changes_or_goes() {
+        let words = |p: &std::path::Path| {
+            let d = Document::open(p).unwrap();
+            (d.page_count().unwrap(), d.page_size(0).unwrap())
+        };
+        for case in ["replaced", "deleted"] {
+            let name = format!("worker-{case}");
+            let file = testpdf::write(&name, &[(100.0, 100.0), (200.0, 100.0)]);
+            let (handle, rx) = spawn(file.0.clone());
+            next(&rx);
+            let plan = Plan::unchanged(2).remove(&[0]).unwrap();
+            handle.send(Request::Edit(plan.clone()));
+            next(&rx);
+            std::fs::remove_file(&file.0).unwrap();
+            let other = testpdf::write("worker-other", &[(10.0, 10.0), (30.0, 10.0), (9.0, 9.0)]);
+            if case == "replaced" {
+                std::fs::rename(&other.0, &file.0).unwrap();
+            }
+            let out = testpdf::temp(&format!("{name}-out"));
+            handle.send(Request::Save {
+                plan,
+                to: out.0.clone(),
+                expect: None,
+            });
+            match next(&rx) {
+                Reply::Saved { result, .. } => assert_eq!(result, Ok(()), "{case}"),
+                _ => panic!("expected a save"),
+            }
+            assert_eq!(words(&out.0), (1, (200.0, 100.0)), "{case}");
+        }
     }
 
     #[test]
