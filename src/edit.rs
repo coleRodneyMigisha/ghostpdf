@@ -904,6 +904,22 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_page_leaves_nothing_behind() {
+        let file = testpdf::write_pointing_back("edit-back");
+        let less = Plan::unchanged(2).remove(&[1]).unwrap();
+        let out = testpdf::temp("edit-back-out");
+        build(&file.0, None, &less)
+            .unwrap()
+            .save_readable(&out.0)
+            .unwrap();
+        let bytes = std::fs::read(&out.0).unwrap();
+        let has = |what: &[u8]| bytes.windows(what.len()).any(|w| w == what);
+        assert!(has(b"(reply)"));
+        assert!(!has(b"(private)"), "the removed page's note");
+        assert!(!has(b"SECONDPAGE"), "the removed page's words");
+    }
+
+    #[test]
     fn a_failed_save_leaves_the_old_file() {
         let file = testpdf::write("edit-keep", &[(10.0, 10.0)]);
         let doc = Document::open(&file.0).unwrap();

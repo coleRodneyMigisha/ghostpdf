@@ -93,6 +93,8 @@ unsafe extern "C" {
     fn gp_set_rotation(d: *mut RawDoc, number: c_int, degrees: c_int);
     fn gp_has_form(d: *mut RawDoc) -> c_int;
     #[cfg(test)]
+    fn gp_save_readable(d: *mut RawDoc, path: *const c_char) -> c_int;
+    #[cfg(test)]
     fn gp_entry(d: *mut RawDoc, path: *const c_char) -> c_int;
     #[cfg(test)]
     fn gp_page_label(d: *mut RawDoc, number: c_int, text: TextCb, user: *mut c_void);
@@ -821,6 +823,17 @@ impl Document {
 /// What the tests look at and the window does not.
 #[cfg(test)]
 impl Document {
+    pub fn save_readable(&self, path: &Path) -> Result<(), String> {
+        let path = c_path(path)?;
+        // SAFETY: `raw` is open and the string is NUL-terminated.
+        let ok = unsafe { gp_save_readable(self.raw.as_ptr(), path.as_ptr()) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err("not saved".into())
+        }
+    }
+
     pub fn entry_len(&self, path: &str) -> usize {
         let path = CString::new(path).expect("path");
         // SAFETY: `raw` is open and the string is NUL-terminated.

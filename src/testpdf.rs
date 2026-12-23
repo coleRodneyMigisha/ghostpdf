@@ -163,6 +163,28 @@ pub fn write_note_thread(name: &str) -> Temp {
     assemble(name, &objects)
 }
 
+/// Two pages: a button and a reply on the first point at the second and at a
+/// note on it.
+pub fn write_pointing_back(name: &str) -> Temp {
+    let draw = "BT (SECONDPAGE) Tj ET";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] /Annots [6 0 R 7 0 R] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] /Contents 5 0 R /Annots [8 0 R] >>"
+            .to_string(),
+        format!("<< /Length {} >>\nstream\n{draw}\nendstream", draw.len()),
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (go) /Rect [1 1 9 9] \
+         /A << /S /GoTo /D [4 0 R /Fit] >> >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Text /Rect [20 1 30 9] /Contents (reply) /IRT 8 0 R >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Text /Rect [1 1 9 9] /Contents (private) /P 4 0 R >>"
+            .to_string(),
+    ];
+    assemble(name, &objects)
+}
+
 /// One page with the given `/Rotate`.
 pub fn write_turned(name: &str, rotate: i32) -> Temp {
     let objects = [

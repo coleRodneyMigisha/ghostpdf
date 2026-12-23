@@ -369,33 +369,36 @@ static void gp_copy_marks(fz_context *ctx, pdf_graft_map *map, pdf_document *dst
     }
 }
 
+#define GP_MOST_FIELDS (1 << 20)
+
 /* MuPDF walks a form's fields, up by /Parent and down by /Kids, when pages move
  * or a field is filled. A family that loops, or nests without end, would hang it
  * or overflow the stack and end the program. */
-static void gp_check_fields(fz_context *ctx, pdf_obj *fields, int depth);
+static void gp_check_fields(fz_context *ctx, pdf_obj *fields, int depth, int *left);
 
-static void gp_check_field(fz_context *ctx, pdf_obj *field, int depth)
+static void gp_check_field(fz_context *ctx, pdf_obj *field, int depth, int *left)
 {
-    if (depth > 64 || pdf_mark_obj(ctx, field))
+    /* `left` stops a family that lists each child twice at every level. */
+    if (depth > 64 || --*left < 0 || pdf_mark_obj(ctx, field))
         fz_throw(ctx, FZ_ERROR_FORMAT, "the file's form is damaged");
     fz_try(ctx)
-        gp_check_fields(ctx, pdf_dict_get(ctx, field, PDF_NAME(Kids)), depth + 1);
+        gp_check_fields(ctx, pdf_dict_get(ctx, field, PDF_NAME(Kids)), depth + 1, left);
     fz_always(ctx)
         pdf_unmark_obj(ctx, field);
     fz_catch(ctx)
         fz_rethrow(ctx);
 }
 
-static void gp_check_fields(fz_context *ctx, pdf_obj *fields, int depth)
+static void gp_check_fields(fz_context *ctx, pdf_obj *fields, int depth, int *left)
 {
     int n = pdf_array_len(ctx, fields);
     for (int i = 0; i < n; i++)
-        gp_check_field(ctx, pdf_array_get(ctx, fields, i), depth);
+        gp_check_field(ctx, pdf_array_get(ctx, fields, i), depth, left);
 }
 
 /* The family `widget` belongs to. `seen` saves walking a large one once for
  * each of its widgets. */
-static void gp_check_family(fz_context *ctx, pdf_obj *widget, pdf_mark_bits *seen)
+static void gp_check_family(fz_context *ctx, pdf_obj *widget, pdf_mark_bits *seen, int *left)
 {
     pdf_obj *top = widget;
     pdf_obj *up;
@@ -405,21 +408,22 @@ static void gp_check_family(fz_context *ctx, pdf_obj *widget, pdf_mark_bits *see
         top = up;
     }
     if (top != widget && pdf_dict_get(ctx, widget, PDF_NAME(Kids)))
-        gp_check_field(ctx, widget, 0);
+        gp_check_field(ctx, widget, 0, left);
     if (!pdf_is_indirect(ctx, top) || !seen || !pdf_mark_bits_set(ctx, seen, top))
-        gp_check_field(ctx, top, 0);
+        gp_check_field(ctx, top, 0, left);
 }
 
 /* Every field the form lists, and every widget on a page, listed or not. */
 static void gp_check_form(fz_context *ctx, pdf_document *pdf)
 {
     pdf_mark_bits *seen = pdf_new_mark_bits(ctx, pdf);
+    int left = GP_MOST_FIELDS;
     fz_try(ctx)
     {
         pdf_obj *fields = pdf_dict_getp(ctx, pdf_trailer(ctx, pdf), "Root/AcroForm/Fields");
         int n = pdf_array_len(ctx, fields);
         for (int i = 0; i < n; i++)
-            gp_check_family(ctx, pdf_array_get(ctx, fields, i), seen);
+            gp_check_family(ctx, pdf_array_get(ctx, fields, i), seen, &left);
         int pages = pdf_count_pages(ctx, pdf);
         for (int p = 0; p < pages; p++) {
             pdf_obj *annots = pdf_dict_get(ctx, pdf_lookup_page_obj(ctx, pdf, p), PDF_NAME(Annots));
@@ -427,7 +431,7 @@ static void gp_check_form(fz_context *ctx, pdf_document *pdf)
             for (int i = 0; i < count; i++) {
                 pdf_obj *annot = pdf_array_get(ctx, annots, i);
                 if (pdf_name_eq(ctx, pdf_dict_get(ctx, annot, PDF_NAME(Subtype)), PDF_NAME(Widget)))
-                    gp_check_family(ctx, annot, seen);
+                    gp_check_family(ctx, annot, seen, &left);
             }
         }
     }
@@ -512,8 +516,9 @@ static void gp_prune_fields(fz_context *ctx, pdf_obj *list, pdf_mark_bits *kept,
             gp_prune_fields(ctx, kids, kept, dropped, depth + 1);
             gone = pdf_array_len(ctx, kids) == 0;
         } else if (pdf_is_indirect(ctx, field)
-                   && pdf_name_eq(ctx, pdf_dict_get(ctx, field, PDF_NAME(Subtype)),
-                                  PDF_NAME(Widget))) {
+                   && (pdf_dict_get(ctx, field, PDF_NAME(Rect))
+                       || pdf_name_eq(ctx, pdf_dict_get(ctx, field, PDF_NAME(Subtype)),
+                                      PDF_NAME(Widget)))) {
             gone = !pdf_mark_bits_set(ctx, kept, field);
         }
         if (gone) {
@@ -604,13 +609,38 @@ static int gp_by_value(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+/* A button on a kept page that jumps to a removed one, or a reply to a note on
+ * it, would keep it all in the file. Empty the removed pages and their marks:
+ * whatever still points at them finds nothing. */
+static void gp_erase(fz_context *ctx, pdf_document *pdf, pdf_obj **old, int count,
+                     const int *numbers, int n, pdf_mark_bits *kept)
+{
+    for (int p = 0; p < count; p++) {
+        int num = pdf_to_num(ctx, old[p]);
+        if (!num || bsearch(&num, numbers, n, sizeof *numbers, gp_by_value))
+            continue;
+        pdf_obj *annots = pdf_dict_get(ctx, old[p], PDF_NAME(Annots));
+        for (int i = 0; i < pdf_array_len(ctx, annots); i++) {
+            pdf_obj *annot = pdf_array_get(ctx, annots, i);
+            /* Asking marks it, so one on two removed pages goes once. */
+            if (pdf_is_indirect(ctx, annot) && !pdf_mark_bits_set(ctx, kept, annot))
+                pdf_delete_object(ctx, pdf, pdf_to_num(ctx, annot));
+        }
+        pdf_delete_object(ctx, pdf, num);
+    }
+}
+
 static void gp_rearrange(fz_context *ctx, pdf_document *pdf, const int *pages, int n)
 {
     pdf_obj *carried[GP_CARRIED] = { NULL };
     pdf_obj *form = NULL, *labels = NULL, *dests = NULL, *files = NULL, *scripts = NULL;
     pdf_mark_bits *kept = NULL, *dropped = NULL;
     int *numbers = NULL; /* of the kept page objects, in order */
+    pdf_obj **old = NULL; /* every page as it was */
+    int count = 0;
     fz_var(numbers);
+    fz_var(old);
+    fz_var(count);
     fz_var(form);
     fz_var(labels);
     fz_var(dests);
@@ -628,6 +658,11 @@ static void gp_rearrange(fz_context *ctx, pdf_document *pdf, const int *pages, i
         dests = pdf_keep_obj(ctx, pdf_dict_get(ctx, root, PDF_NAME(Dests)));
         files = pdf_keep_obj(ctx, pdf_dict_getp(ctx, root, "Names/EmbeddedFiles"));
         scripts = pdf_keep_obj(ctx, pdf_dict_getp(ctx, root, "Names/JavaScript"));
+
+        int all = pdf_count_pages(ctx, pdf);
+        old = fz_malloc_array(ctx, all, pdf_obj *);
+        for (; count < all; count++)
+            old[count] = pdf_keep_obj(ctx, pdf_lookup_page_obj(ctx, pdf, count));
 
         pdf_rearrange_pages(ctx, pdf, n, pages, PDF_CLEAN_STRUCTURE_DROP);
 
@@ -657,13 +692,11 @@ static void gp_rearrange(fz_context *ctx, pdf_document *pdf, const int *pages, i
                     pdf_mark_bits_set(ctx, kept, annot);
             }
         }
+        numbers = fz_malloc_array(ctx, n, int);
+        for (int p = 0; p < n; p++)
+            numbers[p] = pdf_to_num(ctx, pdf_lookup_page_obj(ctx, pdf, p));
+        qsort(numbers, n, sizeof *numbers, gp_by_value);
         /* Old-style named destinations: those that lead to a kept page. */
-        if (pdf_dict_len(ctx, dests) > 0) {
-            numbers = fz_malloc_array(ctx, n, int);
-            for (int p = 0; p < n; p++)
-                numbers[p] = pdf_to_num(ctx, pdf_lookup_page_obj(ctx, pdf, p));
-            qsort(numbers, n, sizeof *numbers, gp_by_value);
-        }
         for (int i = pdf_dict_len(ctx, dests) - 1; i >= 0; i--) {
             pdf_obj *to = pdf_dict_get_val(ctx, dests, i);
             if (pdf_is_dict(ctx, to))
@@ -689,6 +722,7 @@ static void gp_rearrange(fz_context *ctx, pdf_document *pdf, const int *pages, i
         }
         if (labels)
             gp_relabel(ctx, pdf, labels, pages, n);
+        gp_erase(ctx, pdf, old, count, numbers, n, kept);
     }
     fz_always(ctx)
     {
@@ -700,6 +734,9 @@ static void gp_rearrange(fz_context *ctx, pdf_document *pdf, const int *pages, i
         pdf_drop_obj(ctx, files);
         pdf_drop_obj(ctx, scripts);
         fz_free(ctx, numbers);
+        for (int i = 0; i < count; i++)
+            pdf_drop_obj(ctx, old[i]);
+        fz_free(ctx, old);
         pdf_drop_mark_bits(ctx, kept);
         pdf_drop_mark_bits(ctx, dropped);
     }
@@ -748,6 +785,22 @@ int gp_save(gp_doc *d, const char *path, char *err, size_t errlen)
         ok = 1;
     }
     fz_catch(d->ctx) gp_error(err, errlen, fz_caught_message(d->ctx));
+    return ok;
+}
+
+/* For the tests: the same file as gp_save, but with its streams left legible. */
+int gp_save_readable(gp_doc *d, const char *path)
+{
+    int ok = 0;
+    fz_var(ok);
+    fz_try(d->ctx)
+    {
+        pdf_write_options options = pdf_default_write_options;
+        options.do_garbage = 3;
+        pdf_save_document(d->ctx, gp_pdf(d), path, &options);
+        ok = 1;
+    }
+    fz_catch(d->ctx) ok = 0;
     return ok;
 }
 
@@ -1160,7 +1213,8 @@ int gp_fill(gp_doc *d, int number, int index, const char *value, char *err, size
             w = pdf_next_widget(d->ctx, w);
         if (!w)
             fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "no such field");
-        gp_check_family(d->ctx, pdf_annot_obj(d->ctx, w), NULL);
+        int left = GP_MOST_FIELDS;
+        gp_check_family(d->ctx, pdf_annot_obj(d->ctx, w), NULL, &left);
         enum pdf_widget_type type = pdf_widget_type(d->ctx, w);
         if (!value)
             pdf_toggle_widget(d->ctx, w);
