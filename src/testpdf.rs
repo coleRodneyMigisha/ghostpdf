@@ -117,6 +117,31 @@ pub fn write_turned(name: &str, rotate: i32) -> Temp {
     assemble(name, &objects)
 }
 
+/// One page with `n` notes and `n` outline entries, all sharing one 1 MB string.
+pub fn write_shared_text(name: &str, n: usize) -> Temp {
+    let notes: Vec<String> = (0..n).map(|i| format!("{} 0 R", 6 + 2 * i)).collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] /Annots [{}] >>",
+            notes.join(" ")
+        ),
+        "<< /Type /Outlines /First 7 0 R >>".to_string(),
+        format!("({})", "a".repeat(1 << 20)),
+    ];
+    for i in 0..n {
+        objects.push("<< /Type /Annot /Subtype /Text /Rect [1 1 20 20] /Contents 5 0 R >>".into());
+        let next = if i + 1 < n {
+            format!("/Next {} 0 R", 9 + 2 * i)
+        } else {
+            String::new()
+        };
+        objects.push(format!("<< /Title 5 0 R /Parent 4 0 R {next} >>"));
+    }
+    assemble(name, &objects)
+}
+
 /// An 8 x 4 PNG: the left half opaque black, the right half transparent.
 pub fn half_black_png() -> Vec<u8> {
     fn crc(data: &[u8]) -> u32 {

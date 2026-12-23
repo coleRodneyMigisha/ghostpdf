@@ -8,7 +8,43 @@
 typedef struct {
     fz_context *ctx;
     fz_document *doc;
+    size_t used, limit; /* bytes MuPDF holds for this document, and may hold */
 } gp_doc;
+
+/* MuPDF copies some strings once per use, so a small damaged file can ask for
+ * gigabytes. Past the ceiling it gets an error, which it handles, instead of
+ * the machine running out. Each block is preceded by its size. */
+#define GP_HEAD 16
+
+static void *gp_resize(void *user, void *old, size_t n)
+{
+    gp_doc *d = user;
+    size_t *block = old ? (size_t *)((char *)old - GP_HEAD) : NULL;
+    size_t was = block ? *block : 0;
+    if (n > was && n - was > d->limit - d->used)
+        return NULL;
+    block = realloc(block, n + GP_HEAD);
+    if (!block)
+        return NULL;
+    *block = n;
+    d->used += n - was;
+    return (char *)block + GP_HEAD;
+}
+
+static void *gp_alloc(void *user, size_t n)
+{
+    return gp_resize(user, NULL, n);
+}
+
+static void gp_free(void *user, void *old)
+{
+    gp_doc *d = user;
+    if (!old)
+        return;
+    size_t *block = (size_t *)((char *)old - GP_HEAD);
+    d->used -= *block;
+    free(block);
+}
 
 static void gp_error(char *err, size_t n, const char *msg)
 {
@@ -33,11 +69,14 @@ void gp_close(gp_doc *d)
 
 /* `store` caps MuPDF's cache of decoded images and fonts, in bytes. With `data`,
  * the PDF is read from a copy of those bytes and `path` is not touched. */
-gp_doc *gp_open(const char *path, const unsigned char *data, size_t len, size_t store, char *err,
-                size_t errlen)
+gp_doc *gp_open(const char *path, const unsigned char *data, size_t len, size_t store,
+                size_t limit, char *err, size_t errlen)
 {
     gp_doc *d = calloc(1, sizeof *d);
-    if (!d || !(d->ctx = fz_new_context(NULL, NULL, store))) {
+    fz_alloc_context alloc = { d, gp_alloc, gp_resize, gp_free };
+    if (d)
+        d->limit = limit + len; /* the copy of `data` is not the file's doing */
+    if (!d || !(d->ctx = fz_new_context(&alloc, NULL, store))) {
         free(d);
         gp_error(err, errlen, "out of memory");
         return NULL;
@@ -372,6 +411,7 @@ int gp_append(gp_doc *d, const char *path, const unsigned char *data, size_t len
     {
         pdf_document *pdf = gp_pdf(d);
         if (data) {
+            d->limit += len;
             buffer = fz_new_buffer_from_copied_data(d->ctx, data, len);
             stream = fz_open_buffer(d->ctx, buffer);
             other = pdf_open_document_with_stream(d->ctx, stream);

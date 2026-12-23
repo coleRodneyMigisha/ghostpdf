@@ -10,6 +10,13 @@ use std::ptr::NonNull;
 /// MuPDF's cache of decoded images and fonts. Above 8 to 16 MiB, rendering the
 /// test files was no faster and used more memory.
 const STORE_BYTES: usize = 16 << 20;
+/// The most MuPDF may hold for one document. Far above what real files need,
+/// and low enough that a damaged one cannot take the whole machine.
+const MEMORY_LIMIT: usize = 1 << 30;
+/// Text copied out of one page or outline; further text is left out.
+const TEXT_BUDGET: usize = 8 << 20;
+const TITLE_CHARS: usize = 1000;
+const MAX_LINKS: usize = 10_000;
 /// Longest side of a rendered page, to bound memory at extreme zoom.
 const MAX_SIDE: u32 = 8192;
 
@@ -24,6 +31,7 @@ unsafe extern "C" {
         data: *const c_uchar,
         len: usize,
         store: usize,
+        limit: usize,
         err: *mut c_char,
         errlen: usize,
     ) -> *mut RawDoc;
@@ -194,6 +202,24 @@ pub struct Selection {
     pub text: String,
 }
 
+/// `owned`, but no more than `most` bytes of it.
+///
+/// # Safety
+/// As for `owned`.
+unsafe fn capped(text: *const c_char, most: usize) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    // SAFETY: guaranteed by the caller.
+    let bytes = unsafe { CStr::from_ptr(text) }.to_bytes();
+    let mut text = String::from_utf8_lossy(&bytes[..bytes.len().min(most)]).into_owned();
+    // A letter cut in half at the end.
+    if bytes.len() > most && text.ends_with(char::REPLACEMENT_CHARACTER) {
+        text.pop();
+    }
+    text
+}
+
 /// # Safety
 /// `text` is null or a NUL-terminated string that lives through the call.
 unsafe fn owned(text: *const c_char) -> String {
@@ -216,7 +242,8 @@ unsafe extern "C" fn push_heading(
     page: c_int,
 ) {
     // SAFETY: see above.
-    let (out, title) = unsafe { (&mut *user.cast::<Vec<Heading>>(), owned(title)) };
+    let (out, title) = unsafe { (&mut *user.cast::<Vec<Heading>>(), capped(title, 4096)) };
+    let title = title.chars().take(TITLE_CHARS).collect();
     out.push(Heading {
         depth: depth.max(0) as usize,
         title,
@@ -234,7 +261,11 @@ unsafe extern "C" fn push_link(
     uri: *const c_char,
 ) {
     // SAFETY: see above.
-    let (out, uri) = unsafe { (&mut *user.cast::<Vec<Link>>(), owned(uri)) };
+    let (out, uri) = unsafe { (&mut *user.cast::<Vec<Link>>(), capped(uri, 65537)) };
+    // Cut short, an address would lead somewhere else: leave the link out.
+    if uri.len() > 65536 || out.len() >= MAX_LINKS {
+        return;
+    }
     let target = usize::try_from(page).map_or(Target::Uri(uri), Target::Page);
     out.push(Link {
         rect: Rect { x0, y0, x1, y1 },
@@ -285,14 +316,15 @@ unsafe extern "C" fn push_mark(
     size: c_float,
 ) {
     // SAFETY: see above; `rgb` holds three values.
-    let (out, rgb, text, excerpt) = unsafe {
+    let (list, rgb) = unsafe {
         (
-            &mut *user.cast::<Vec<Seen>>(),
+            &mut *user.cast::<Listed<Seen>>(),
             std::slice::from_raw_parts(rgb, 3),
-            owned(text),
-            owned(excerpt),
         )
     };
+    // SAFETY: see above.
+    let (text, excerpt) = unsafe { (list.take(text), list.take(excerpt)) };
+    let out = &mut list.items;
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     out.push(Seen {
         index: out.len(),
@@ -329,7 +361,10 @@ unsafe extern "C" fn push_field(
     locked: c_int,
 ) {
     // SAFETY: see above.
-    let (out, value) = unsafe { (&mut *user.cast::<Vec<Field>>(), owned(value)) };
+    let list = unsafe { &mut *user.cast::<Listed<Field>>() };
+    // SAFETY: see above.
+    let value = unsafe { list.take(value) };
+    let out = &mut list.items;
     out.push(Field {
         index: out.len(),
         kind: usize::try_from(kind)
@@ -346,8 +381,13 @@ unsafe extern "C" fn push_field(
 
 unsafe extern "C" fn push_option(user: *mut c_void, option: *const c_char) {
     // SAFETY: see above.
-    let (out, option) = unsafe { (&mut *user.cast::<Vec<Field>>(), owned(option)) };
-    if let Some(field) = out.last_mut() {
+    let list = unsafe { &mut *user.cast::<Listed<Field>>() };
+    if list.spent >= TEXT_BUDGET {
+        return;
+    }
+    // SAFETY: see above.
+    let option = unsafe { list.take(option) };
+    if let Some(field) = list.items.last_mut() {
         field.options.push(option);
     }
 }
@@ -360,8 +400,36 @@ unsafe extern "C" fn push_mark_box(
     y1: c_float,
 ) {
     // SAFETY: see above.
-    if let Some(mark) = unsafe { &mut *user.cast::<Vec<Seen>>() }.last_mut() {
+    if let Some(mark) = unsafe { &mut *user.cast::<Listed<Seen>>() }
+        .items
+        .last_mut()
+    {
         mark.boxes.push(Rect { x0, y0, x1, y1 });
+    }
+}
+
+/// A list being filled from the shim, and the bytes of text copied for it.
+struct Listed<T> {
+    items: Vec<T>,
+    spent: usize,
+}
+
+impl<T> Listed<T> {
+    fn new() -> Self {
+        Listed {
+            items: Vec::new(),
+            spent: 0,
+        }
+    }
+
+    /// # Safety
+    /// As for `owned`.
+    unsafe fn take(&mut self, text: *const c_char) -> String {
+        // SAFETY: guaranteed by the caller.
+        let text = unsafe { capped(text, TEXT_BUDGET.saturating_sub(self.spent)) };
+        // Counted even when empty, so that endless entries also run out.
+        self.spent += text.len() + 64;
+        text
     }
 }
 
@@ -414,12 +482,26 @@ impl Document {
 
     /// Open the PDF held in `bytes`, if given, in place of the one at `path`.
     pub fn open_from(path: &Path, bytes: Option<&[u8]>) -> Result<Document, String> {
+        Document::open_within(path, bytes, MEMORY_LIMIT)
+    }
+
+    fn open_within(path: &Path, bytes: Option<&[u8]>, limit: usize) -> Result<Document, String> {
         let path = c_path(path)?;
         let (data, len) = bytes.map_or((std::ptr::null(), 0), |b| (b.as_ptr(), b.len()));
         let mut err = ErrBuf::new();
         // SAFETY: the pointers are valid for the call, `data` is null or `len`
         // bytes long; the shim returns null on failure.
-        let raw = unsafe { gp_open(path.as_ptr(), data, len, STORE_BYTES, err.ptr(), err.len()) };
+        let raw = unsafe {
+            gp_open(
+                path.as_ptr(),
+                data,
+                len,
+                STORE_BYTES,
+                limit,
+                err.ptr(),
+                err.len(),
+            )
+        };
         NonNull::new(raw)
             .map(|raw| Document { raw })
             .ok_or_else(|| err.message())
@@ -570,7 +652,7 @@ impl Document {
     }
 
     pub fn marks(&self, page: usize) -> Vec<Seen> {
-        let mut out: Vec<Seen> = Vec::new();
+        let mut out: Listed<Seen> = Listed::new();
         if let Ok(number) = c_int::try_from(page) {
             // SAFETY: `out` outlives the call and matches both callbacks' type.
             unsafe {
@@ -583,7 +665,7 @@ impl Document {
                 )
             };
         }
-        out
+        out.items
     }
 
     pub fn add_mark(&self, page: usize, mark: &Mark) -> Result<(), String> {
@@ -692,7 +774,7 @@ impl Document {
     }
 
     pub fn fields(&self, page: usize) -> Vec<Field> {
-        let mut out: Vec<Field> = Vec::new();
+        let mut out: Listed<Field> = Listed::new();
         if let Ok(number) = c_int::try_from(page) {
             // SAFETY: `out` outlives the call and matches both callbacks' type.
             unsafe {
@@ -705,7 +787,7 @@ impl Document {
                 )
             };
         }
-        out
+        out.items
     }
 
     pub fn fill(&self, page: usize, index: usize, fill: &Fill) -> Result<(), String> {
@@ -866,6 +948,25 @@ mod tests {
         let doc = Document::open(&file.0).unwrap();
         assert_eq!(doc.page_size(0).unwrap(), (595.0, 842.0));
         assert_eq!(doc.search(0, "plain").len(), 1);
+    }
+
+    #[test]
+    fn a_file_that_multiplies_its_text_is_held_in_bounds() {
+        let file = testpdf::write_shared_text("shared", 300);
+        // 300 headings sharing 1 MB: more than this document is allowed.
+        let small = Document::open_within(&file.0, None, 64 << 20).unwrap();
+        assert!(small.outline().is_empty());
+        assert_eq!(small.page_count().unwrap(), 1);
+        small.render(0, 1.0).unwrap();
+        let doc = Document::open(&file.0).unwrap();
+        let outline = doc.outline();
+        assert_eq!(outline.len(), 300);
+        assert_eq!(outline[0].title.len(), TITLE_CHARS);
+        let marks = doc.marks(0);
+        assert_eq!(marks.len(), 300);
+        assert_eq!(marks[0].text.len(), 1 << 20);
+        let copied: usize = marks.iter().map(|m| m.text.len()).sum();
+        assert!(copied <= TEXT_BUDGET, "{copied}");
     }
 
     #[test]

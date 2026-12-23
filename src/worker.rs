@@ -9,6 +9,9 @@ use crate::theme::Rgb;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+/// The most text listed for a whole document's marks or form fields.
+const LISTED_TEXT: usize = 32 << 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Job {
     /// Rises when marks change, so old pictures of a page are replaced.
@@ -229,12 +232,22 @@ fn run(path: PathBuf, requests: &mpsc::Receiver<Request>, replies: &async_channe
                 Request::Fields => {
                     let all =
                         (0..count).flat_map(|p| doc.fields(p).into_iter().map(move |f| (p, f)));
+                    let mut spent = 0;
+                    let all = all.take_while(|(_, f)| {
+                        spent += f.value.len() + f.options.iter().map(String::len).sum::<usize>();
+                        spent <= LISTED_TEXT
+                    });
                     send(Reply::Fields(all.take(5000).collect()))
                 }
                 Request::AllMarks => {
                     let all = (0..count)
                         .filter(|&p| doc.has_marks(p))
                         .flat_map(|p| doc.marks(p).into_iter().map(move |m| (p, m)));
+                    let mut spent = 0;
+                    let all = all.take_while(|(_, m)| {
+                        spent += m.text.len() + m.excerpt.len();
+                        spent <= LISTED_TEXT
+                    });
                     send(Reply::AllMarks(all.take(5000).collect()))
                 }
                 Request::Edit(plan) => {
