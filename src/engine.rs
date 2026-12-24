@@ -65,6 +65,7 @@ unsafe extern "C" {
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
+    fn gp_ready(d: *mut RawDoc, err: *mut c_char, errlen: usize) -> c_int;
     fn gp_arrange(
         d: *mut RawDoc,
         pages: *const c_int,
@@ -888,6 +889,15 @@ impl Document {
             )
         };
         usize::try_from(n).map_err(|_| err.message())
+    }
+
+    /// Find and repair any damage before the first edit: done later, it would
+    /// undo the edits.
+    pub fn ready(&self) -> Result<(), String> {
+        let mut err = ErrBuf::new();
+        // SAFETY: `raw` is open and the error buffer is valid.
+        let ok = unsafe { gp_ready(self.raw.as_ptr(), err.ptr(), err.len()) };
+        if ok != 0 { Ok(()) } else { Err(err.message()) }
     }
 
     /// Keep the listed pages, in that order, each with its quarter turns.

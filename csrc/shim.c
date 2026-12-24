@@ -441,6 +441,27 @@ static void gp_check_form(fz_context *ctx, pdf_document *pdf)
         fz_rethrow(ctx);
 }
 
+/* When MuPDF meets a damaged object it rebuilds the document from the file's
+ * own bytes, and every edit made so far is gone. So look at each object before
+ * the first edit, and have that happen now. */
+static void gp_settle(fz_context *ctx, pdf_document *pdf)
+{
+    int n = pdf_xref_len(ctx, pdf);
+    for (int i = 1; i < n && !pdf->repair_attempted; i++) {
+        fz_try(ctx)
+        {
+            pdf_xref_entry *entry = pdf_get_xref_entry_no_null(ctx, pdf, i);
+            if (entry->type == 'n' || entry->type == 'o')
+                pdf_drop_obj(ctx, pdf_load_object(ctx, pdf, i));
+        }
+        fz_catch(ctx)
+        {
+            fz_rethrow_if(ctx, FZ_ERROR_SYSTEM);
+            fz_ignore_error(ctx);
+        }
+    }
+}
+
 /* Copy every page of another PDF onto the end. Returns how many, or -1. */
 int gp_append(gp_doc *d, const char *path, const unsigned char *data, size_t len, char *err,
               size_t errlen)
@@ -468,6 +489,7 @@ int gp_append(gp_doc *d, const char *path, const unsigned char *data, size_t len
         }
         if (pdf_needs_password(d->ctx, other))
             fz_throw(d->ctx, FZ_ERROR_ARGUMENT, "the file to merge is password-protected");
+        gp_settle(d->ctx, other);
         /* Form fields cannot move between files: keep what they show. */
         pdf_bake_document(d->ctx, other, 0, 1);
         map = pdf_new_graft_map(d->ctx, pdf);
@@ -769,6 +791,24 @@ int gp_arrange(gp_doc *d, const int *pages, const unsigned char *turns, int n, c
 }
 
 /* Write the whole document anew, so removed pages are really gone. */
+/* Before editing. Fails if the repaired file has other pages than the one shown. */
+int gp_ready(gp_doc *d, char *err, size_t errlen)
+{
+    int ok = 0;
+    fz_var(ok);
+    fz_try(d->ctx)
+    {
+        pdf_document *pdf = gp_pdf(d);
+        int pages = pdf_count_pages(d->ctx, pdf);
+        gp_settle(d->ctx, pdf);
+        if (pdf_count_pages(d->ctx, pdf) != pages)
+            fz_throw(d->ctx, FZ_ERROR_FORMAT, "the file is too damaged to edit");
+        ok = 1;
+    }
+    fz_catch(d->ctx) gp_error(err, errlen, fz_caught_message(d->ctx));
+    return ok;
+}
+
 int gp_save(gp_doc *d, const char *path, char *err, size_t errlen)
 {
     int ok = 0;
@@ -781,7 +821,11 @@ int gp_save(gp_doc *d, const char *path, char *err, size_t errlen)
         options.do_compress = 1;
         options.do_compress_images = 1;
         options.do_compress_fonts = 1;
+        int repaired = pdf->repair_attempted;
         pdf_save_document(d->ctx, pdf, path, &options);
+        /* A repair this late has lost the edits: see gp_settle. */
+        if (pdf->repair_attempted != repaired)
+            fz_throw(d->ctx, FZ_ERROR_FORMAT, "the file is damaged, and the edits were not saved");
         ok = 1;
     }
     fz_catch(d->ctx) gp_error(err, errlen, fz_caught_message(d->ctx));

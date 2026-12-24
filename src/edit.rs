@@ -390,6 +390,7 @@ pub fn build_from(
     if doc.needs_password() && !password.is_some_and(|p| doc.authenticate(p)) {
         return Err("the file needs its password".into());
     }
+    doc.ready()?;
     // Where each source's pages start once all are appended to the original.
     let mut starts = vec![0];
     let mut total = doc.page_count()?;
@@ -917,6 +918,25 @@ mod tests {
         assert!(has(b"(reply)"));
         assert!(!has(b"(private)"), "the removed page's note");
         assert!(!has(b"SECONDPAGE"), "the removed page's words");
+    }
+
+    #[test]
+    fn edits_to_a_slightly_damaged_file_are_saved() {
+        // Two pages, and an object that cannot be read, which nothing looks at
+        // before the save does.
+        let file = testpdf::write_one_bad_object("edit-bad-object");
+        let mark = Mark {
+            shape: Shape::Note(5.0, 5.0),
+            colour: crate::marks::COLOURS[0],
+            text: "kept".into(),
+        };
+        let plan = Plan::unchanged(2).remove(&[0]).unwrap();
+        let plan = plan.add(0, mark).unwrap();
+        let out = testpdf::temp("edit-bad-object-out");
+        save(&build(&file.0, None, &plan).unwrap(), &out.0).unwrap();
+        let saved = Document::open(&out.0).unwrap();
+        assert_eq!(saved.page_count(), Ok(1));
+        assert_eq!(saved.marks(0).len(), 1);
     }
 
     #[test]

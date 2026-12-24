@@ -185,6 +185,27 @@ pub fn write_pointing_back(name: &str) -> Temp {
     assemble(name, &objects)
 }
 
+/// Two pages, with one byte wrong at the start of an object the second uses.
+pub fn write_one_bad_object(name: &str) -> Temp {
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99]";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+        format!("{page} >>"),
+        format!("{page} /Extra 5 0 R >>"),
+        "<< /Damaged true >>".to_string(),
+    ];
+    let file = assemble(name, &objects);
+    let mut bytes = std::fs::read(&file.0).expect("read test pdf");
+    let at = bytes
+        .windows(7)
+        .position(|w| w == b"5 0 obj")
+        .expect("object 5");
+    bytes[at + 7] = 0xcd;
+    std::fs::write(&file.0, bytes).expect("write test pdf");
+    file
+}
+
 /// One page with the given `/Rotate`.
 pub fn write_turned(name: &str, rotate: i32) -> Temp {
     let objects = [
